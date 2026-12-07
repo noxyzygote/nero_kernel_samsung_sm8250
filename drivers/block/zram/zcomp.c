@@ -11,7 +11,6 @@
 
 #include "zcomp.h"
 
-<<<<<<< HEAD
 #include "backend_lzo.h"
 #include "backend_lzorle.h"
 #include "backend_lz4.h"

@@ -105,7 +105,6 @@ static inline bool sugov_hold_freq(struct sugov_cpu *sg_cpu)
 
 static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
 {
-<<<<<<< HEAD
         sg_policy->freq_update_delay_ns =
                 (s64)sg_policy->tunables->rate_limit_us * NSEC_PER_USEC;
 }
@@ -181,15 +180,6 @@ sugov_apply_response_time(unsigned long util, int cpu)
 	return min_t(unsigned long,
 		     mult >> SCHED_CAPACITY_SHIFT,
 		     SCHED_CAPACITY_SCALE);
-	/*
-	 * Cast rate_limit_us before multiplication to force 64-bit arithmetic.
-	 * Otherwise, on 32-bit platforms, both operands are converted to
-	 * 32-bit unsigned long and the multiplication may overflow.
-	 */
-	sg_policy->up_rate_delay_ns =
-		(s64)sg_policy->tunables->up_rate_limit_us * NSEC_PER_USEC;
-	sg_policy->down_rate_delay_ns =
-		(s64)sg_policy->tunables->down_rate_limit_us * NSEC_PER_USEC;
 }
 
 static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
@@ -884,6 +874,7 @@ response_time_ms_store(struct gov_attr_set *attr_set, const char *buf, size_t co
 			sugov_update_response_time_mult(sg_policy);
 			/* update all associated policies*/
 		}
+	}
 
 	return count;
 }
