@@ -53,7 +53,7 @@ jobs:
         run: |
           export DEVICE=${{ env.DEVICE }}
           export BUILD=${{ env.BUILD }}
-          ./build-cpullvm23.sh
+          ./build.sh
 
       - name: Set Build End Time
         run: echo "END_TIME=$(date +%s)" >> $GITHUB_ENV
