@@ -88,7 +88,7 @@ TRACE_EVENT(cma_alloc_start,
 		  __entry->align)
 );
 
-DEFINE_EVENT(cma_alloc_class, cma_alloc_finish
+DEFINE_EVENT(cma_alloc_class, cma_alloc_finish,
 	TP_PROTO(const char *name, unsigned long pfn, const struct page *page,
 		 unsigned int count, unsigned int align),
 	TP_ARGS(name, pfn, page, count, align)
