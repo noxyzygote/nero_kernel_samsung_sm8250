@@ -33,7 +33,7 @@ done
 AK3_REPO="https://github.com/Lazy-Encrypted/AnyKernel3"
 AK3_BRANCH="oplus"
 
-ZIPNAME="tachyon-kernel-$(date '+%Y%m%d')-sdclang20.zip"
+ZIPNAME="not-$(date '+%Y%m%d')-sdclang20.zip"
 TC_DIR="${TC_DIR:-$(pwd)/tc/sdclang20}"
 if [ "$PREBUILT_MODE" -eq 1 ]; then
     DEFCONFIG="vendor/kona-perf_defconfig vendor/samsung/kona-sec-common.config vendor/samsung/$DEVICE.config vendor/not/localversion.config vendor/extra/sdclang.config"
@@ -48,7 +48,7 @@ PREBUILT_DIR="$OUT_DIR/prebuilt-kernel"
 
 if test -z "$(git rev-parse --show-cdup 2>/dev/null)" &&
    head=$(git rev-parse --verify HEAD 2>/dev/null); then
-    ZIPNAME="tachyon-kernel-$(date '+%Y%m%d')-$(echo "$head" | cut -c1-12)-sdclang20-$DEVICE.zip"
+    ZIPNAME="not-$(date '+%Y%m%d')-$(echo "$head" | cut -c1-12)-sdclang20-$DEVICE.zip"
 fi
 
 if ! [ -d "$TC_DIR/bin" ]; then

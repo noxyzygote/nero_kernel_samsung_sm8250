@@ -36,7 +36,7 @@ AK3_BRANCH="${AK3_BRANCH:-oplus}"
 CPULLVM_VERSION="${CPULLVM_VERSION:-23.1.0}"
 CPULLVM_URL="${CPULLVM_URL:-https://github.com/qualcomm/cpullvm-toolchain/releases/download/cpullvm-${CPULLVM_VERSION}/cpullvm-${CPULLVM_VERSION}-Linux-x86_64-Ubuntu24.tar.xz}"
 
-ZIPNAME="tachyon-kernel-$(date '+%Y%m%d')-cpullvm23.zip"
+ZIPNAME="not-$(date '+%Y%m%d')-cpullvm23.zip"
 TC_DIR="${TC_DIR:-$(pwd)/tc/sdclang23}"
 if [ "$PREBUILT_MODE" -eq 1 ]; then
     DEFCONFIG="vendor/kona-perf_defconfig vendor/samsung/kona-sec-common.config vendor/samsung/$DEVICE.config vendor/not/localversion.config vendor/extra/sdclang.config"
@@ -51,7 +51,7 @@ PREBUILT_DIR="$OUT_DIR/prebuilt-kernel"
 
 if test -z "$(git rev-parse --show-cdup 2>/dev/null)" &&
    head=$(git rev-parse --verify HEAD 2>/dev/null); then
-    ZIPNAME="tachyon-kernel-$(date '+%Y%m%d')-$(echo "$head" | cut -c1-12)-cpullvm23-$DEVICE.zip"
+    ZIPNAME="not-$(date '+%Y%m%d')-$(echo "$head" | cut -c1-12)-cpullvm23-$DEVICE.zip"
 fi
 
 if [ ! -e KernelSU/kernel/Makefile ]; then
