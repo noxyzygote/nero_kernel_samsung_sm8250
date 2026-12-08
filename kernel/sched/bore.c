@@ -2,8 +2,15 @@
 /*
  *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
  *  Copyright (C) 2021-2025 Masahito Suzuki <firelzrd@gmail.com>
+ *
+ *  SM8250 (Qualcomm Kona) performance optimizations:
+ *  - Static branch jump labels on scheduler hot paths
+ *  - Fast-path short-circuiting for kthreads and unchanged penalty scores
+ *  - Heterogeneous big.LITTLE capacity-aware burst time normalization
+ *  - Reduced fork burst-cache scan footprint and bounded RCU-safe traversal
  */
 #include <linux/cpuset.h>
+#include <linux/jump_label.h>
 #include <linux/sched/task.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/bore.h>
@@ -11,12 +18,20 @@
 #include "sched.h"
 
 #ifdef CONFIG_SCHED_BORE
+DEFINE_STATIC_KEY_TRUE(sched_bore_key);
+#ifdef CONFIG_SMP
+DEFINE_STATIC_KEY_TRUE(sched_burst_cap_scale_key);
+#endif
+
 u8   __read_mostly sched_bore                   = 1;
 u8   __read_mostly sched_burst_inherit_type     = 2;
 u8   __read_mostly sched_burst_smoothness       = 1;
 u8   __read_mostly sched_burst_penalty_offset   = 24;
-uint __read_mostly sched_burst_penalty_scale    = 1536;
-uint __read_mostly sched_burst_cache_lifetime   = 75000000;
+uint __read_mostly sched_burst_penalty_scale    = 1280;
+uint __read_mostly sched_burst_cache_lifetime   = 100000000;
+#ifdef CONFIG_SMP
+u8   __read_mostly sched_burst_capacity_scale   = 1;
+#endif
 static unsigned int __maybe_unused bore_zero    =    0;
 static unsigned int __maybe_unused bore_one     =    1;
 static unsigned int __maybe_unused bore_two     =    2;
@@ -27,8 +42,9 @@ static unsigned int __maybe_unused maxval_8_bits  =  255;
 static unsigned int __maybe_unused maxval_12_bits = 4095;
 
 #define MAX_BURST_PENALTY ((40U << 8) - 1)
-#define BURST_CACHE_SAMPLE_LIMIT 63
+#define BURST_CACHE_SAMPLE_LIMIT 32
 #define BURST_CACHE_SCAN_LIMIT (BURST_CACHE_SAMPLE_LIMIT * 2)
+#define BURST_CACHE_DEPTH_LIMIT 16
 
 static u32 bore_reciprocal_lut[BURST_CACHE_SAMPLE_LIMIT + 1];
 
@@ -113,27 +129,42 @@ static void reweight_task_by_prio(struct task_struct *p, int prio)
 u8 effective_prio_bore(struct task_struct *p)
 {
 	int prio = p->static_prio - MAX_RT_PRIO;
-	s32 diff;
 
-	prio += p->bore.score & -(s32)sched_bore;
+	if (static_branch_likely(&sched_bore_key))
+		prio += p->bore.score;
 	prio &= ~(prio >> 31);
-	diff = prio - maxval_prio;
-	prio -= (diff & ~(diff >> 31));
+	if (unlikely(prio > maxval_prio))
+		prio = maxval_prio;
 	return (u8)prio;
 }
 
-static void update_penalty(struct task_struct *p)
+static inline void update_penalty(struct task_struct *p)
 {
 	struct bore_ctx *ctx = &p->bore;
-	u8 prev_prio = effective_prio_bore(p);
-	s32 diff = (s32)ctx->curr_penalty - (s32)ctx->prev_penalty;
-	u16 max_val = ctx->curr_penalty - (diff & (diff >> 31));
-	u32 is_kthread = !!(p->flags & PF_KTHREAD);
-	u8 new_prio;
+	u16 max_val;
+	u8 prev_score, prev_prio, new_prio;
 
-	ctx->penalty = max_val & -(s32)(!is_kthread);
+	if (unlikely(p->flags & PF_KTHREAD)) {
+		ctx->penalty = 0;
+		return;
+	}
 
+	max_val = max(ctx->curr_penalty, ctx->prev_penalty);
+	prev_score = ctx->score;
+
+	/*
+	 * Fast path: skip effective priority computation and entity reweight
+	 * whenever only the fractional penalty bits change (score unchanged).
+	 */
+	if (likely((max_val >> 8) == prev_score)) {
+		ctx->penalty = max_val;
+		return;
+	}
+
+	prev_prio = effective_prio_bore(p);
+	ctx->penalty = max_val;
 	new_prio = effective_prio_bore(p);
+
 	if (new_prio != prev_prio)
 		reweight_task_by_prio(p, new_prio);
 }
@@ -143,8 +174,26 @@ void update_curr_bore(struct task_struct *p, u64 delta_exec)
 	struct bore_ctx *ctx = &p->bore;
 	u32 curr_penalty;
 
-	if (ctx->stop_update)
+	if (unlikely(ctx->stop_update) || unlikely(p->flags & PF_KTHREAD))
 		return;
+
+#ifdef CONFIG_SMP
+	/*
+	 * Normalize burst duration by CPU compute capacity on asymmetric
+	 * big.LITTLE topologies (SM8250: Cortex-A55 / Cortex-A77 / Prime)
+	 * so interactive tasks scheduled on Little cores do not accumulate
+	 * disproportionate wall-clock burst penalties.
+	 */
+	if (static_branch_likely(&sched_burst_cap_scale_key)) {
+		unsigned long cap = arch_scale_cpu_capacity(task_cpu(p));
+
+		if (cap < SCHED_CAPACITY_SCALE) {
+			delta_exec = cap_scale(delta_exec, cap);
+			if (unlikely(!delta_exec))
+				delta_exec = 1;
+		}
+	}
+#endif
 
 	ctx->burst_time += delta_exec;
 	curr_penalty = ctx->curr_penalty = calc_burst_penalty(ctx->burst_time);
@@ -157,8 +206,18 @@ void update_curr_bore(struct task_struct *p, u64 delta_exec)
 void restart_burst_bore(struct task_struct *p)
 {
 	struct bore_ctx *ctx = &p->bore;
-	u32 new_penalty = binary_smooth(ctx->curr_penalty, ctx->prev_penalty);
+	u32 new_penalty;
 
+	if (unlikely(p->flags & PF_KTHREAD))
+		return;
+
+	/* Fast path for short interactive bursts with zero accumulated penalty */
+	if (likely(!ctx->curr_penalty && !ctx->prev_penalty)) {
+		ctx->burst_time = 0;
+		return;
+	}
+
+	new_penalty = binary_smooth(ctx->curr_penalty, ctx->prev_penalty);
 	ctx->prev_penalty = new_penalty;
 	ctx->curr_penalty = 0;
 	ctx->burst_time = 0;
@@ -270,15 +329,17 @@ static u32 inherit_from_ancestor_hub(struct task_struct *parent,
 	struct task_struct *next;
 	struct bore_bc *bc;
 	u32 sole_child_count = 0;
+	u32 depth = 0;
 
 	if (clone_flags & CLONE_PARENT) {
 		ancestor = rcu_dereference(ancestor->real_parent);
 		sole_child_count = 1;
 	}
 
-	for (; (next = rcu_dereference(ancestor->real_parent)) != ancestor &&
+	for (; depth < BURST_CACHE_DEPTH_LIMIT &&
+	     (next = rcu_dereference(ancestor->real_parent)) != ancestor &&
 	     count_children_upto2(ancestor) <= sole_child_count;
-	     ancestor = next, sole_child_count = 1)
+	     ancestor = next, sole_child_count = 1, depth++)
 		;
 
 	bc = &ancestor->bore.subtree;
@@ -289,15 +350,26 @@ static u32 inherit_from_ancestor_hub(struct task_struct *parent,
 
 		for_each_child_task(ancestor, direct_child) {
 			struct task_struct *descendant = direct_child;
+			u32 desc_depth;
 
 			if (count >= BURST_CACHE_SAMPLE_LIMIT)
 				break;
 			if (scan_count++ >= BURST_CACHE_SCAN_LIMIT)
 				break;
 
-			while (count_children_upto2(descendant) == 1)
-				descendant = list_first_entry(&descendant->children,
-							      struct task_struct, sibling);
+			for (desc_depth = 0;
+			     desc_depth < BURST_CACHE_DEPTH_LIMIT &&
+			     count_children_upto2(descendant) == 1;
+			     desc_depth++) {
+				struct list_head *first =
+					READ_ONCE(descendant->children.next);
+
+				if (unlikely(first == &descendant->children))
+					break;
+				descendant = list_entry(first,
+							struct task_struct,
+							sibling);
+			}
 
 			if (!task_is_bore_eligible(descendant))
 				continue;
@@ -342,26 +414,36 @@ static u32 inherit_from_thread_group(struct task_struct *p, u64 now)
 void task_fork_bore(struct task_struct *p,
 		    struct task_struct *parent, u64 clone_flags, u64 now)
 {
-	struct bore_ctx *ctx;
+	struct bore_ctx *ctx = &p->bore;
 	u32 inherited_penalty;
 
-	if (!task_is_bore_eligible(p) || unlikely(!sched_bore))
+	/* Never inherit stale parent burst caches or transient wait flags */
+	ctx->subtree.value = 0;
+	ctx->group.value   = 0;
+	ctx->stop_update   = false;
+	ctx->futex_waiting = false;
+
+	if (!static_branch_likely(&sched_bore_key) ||
+	    unlikely(p->flags & PF_KTHREAD) ||
+	    !task_is_bore_eligible(p)) {
+		ctx->burst_time   = 0;
+		ctx->curr_penalty = 0;
+		ctx->prev_penalty = 0;
+		ctx->penalty      = 0;
 		return;
+	}
 
 	rcu_read_lock();
-	ctx = &p->bore;
 	inherited_penalty = (clone_flags & CLONE_THREAD) ?
 		inherit_from_thread_group(parent, now) :
 		inherit_penalty_fn(parent, clone_flags, now);
+	rcu_read_unlock();
 
 	if (ctx->prev_penalty < inherited_penalty)
 		ctx->prev_penalty = inherited_penalty;
 	ctx->curr_penalty  = 0;
 	ctx->burst_time    = 0;
-	ctx->stop_update   = false;
-	ctx->futex_waiting = false;
 	update_penalty(p);
-	rcu_read_unlock();
 }
 
 void reset_task_bore(struct task_struct *p)
@@ -387,7 +469,7 @@ void __init sched_init_bore(void)
 {
 	int i;
 
-	printk(KERN_INFO "%s %s by %s\n",
+	printk(KERN_INFO "%s %s by %s (SM8250 tuned)\n",
 		SCHED_BORE_PROGNAME, SCHED_BORE_VERSION, SCHED_BORE_AUTHOR);
 
 	for (i = 1; i <= BURST_CACHE_SAMPLE_LIMIT; i++)
@@ -399,12 +481,12 @@ void __init sched_init_bore(void)
 
 static void readjust_all_task_weights(void)
 {
-	struct task_struct *task;
+	struct task_struct *g, *task;
 	struct rq *rq;
 	struct rq_flags rf;
 
-	write_lock_irq(&tasklist_lock);
-	for_each_process(task) {
+	read_lock_irq(&tasklist_lock);
+	for_each_process_thread(g, task) {
 		if (!task_is_bore_eligible(task))
 			continue;
 		rq = task_rq_lock(task, &rf);
@@ -412,7 +494,7 @@ static void readjust_all_task_weights(void)
 		reweight_task_by_prio(task, effective_prio_bore(task));
 		task_rq_unlock(rq, task, &rf);
 	}
-	write_unlock_irq(&tasklist_lock);
+	read_unlock_irq(&tasklist_lock);
 }
 
 #ifdef CONFIG_SYSCTL
@@ -452,6 +534,11 @@ int sched_bore_update_handler(struct ctl_table *table,
 	if (ret || !write)
 		return ret;
 
+	if (sched_bore)
+		static_branch_enable(&sched_bore_key);
+	else
+		static_branch_disable(&sched_bore_key);
+
 	readjust_all_task_weights();
 
 	return 0;
@@ -469,6 +556,24 @@ int sched_burst_inherit_type_update_handler(struct ctl_table *table,
 
 	return 0;
 }
+
+#ifdef CONFIG_SMP
+static int sched_burst_cap_scale_update_handler(struct ctl_table *table,
+		int write, void *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+
+	if (ret || !write)
+		return ret;
+
+	if (sched_burst_capacity_scale)
+		static_branch_enable(&sched_burst_cap_scale_key);
+	else
+		static_branch_disable(&sched_burst_cap_scale_key);
+
+	return 0;
+}
+#endif
 
 static int sched_min_base_slice_update_handler(struct ctl_table *table,
 		int write, void *buffer, size_t *lenp, loff_t *ppos)
@@ -536,6 +641,17 @@ static struct ctl_table sched_bore_sysctls[] = {
 		.mode		= 0644,
 		.proc_handler	= proc_douintvec,
 	},
+#ifdef CONFIG_SMP
+	{
+		.procname	= "sched_burst_capacity_scale",
+		.data		= &sched_burst_capacity_scale,
+		.maxlen		= sizeof(u8),
+		.mode		= 0644,
+		.proc_handler	= sched_burst_cap_scale_update_handler,
+		.extra1		= &bore_zero,
+		.extra2		= &bore_one,
+	},
+#endif
 	{
 		.procname	= "sched_min_base_slice_ns",
 		.data		= &sysctl_sched_min_base_slice,

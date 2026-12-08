@@ -5,6 +5,7 @@
 #include <linux/sched.h>
 #include <linux/sched/cputime.h>
 #include <linux/atomic.h>
+#include <linux/jump_label.h>
 #include <linux/list.h>
 #include <linux/rcupdate.h>
 #include <linux/sysctl.h>
@@ -14,12 +15,17 @@
 
 #define SCHED_BORE_VERSION  "6.6.1"
 
+DECLARE_STATIC_KEY_TRUE(sched_bore_key);
+
 extern u8   __read_mostly sched_bore;
 extern u8   __read_mostly sched_burst_inherit_type;
 extern u8   __read_mostly sched_burst_smoothness;
 extern u8   __read_mostly sched_burst_penalty_offset;
 extern uint __read_mostly sched_burst_penalty_scale;
 extern uint __read_mostly sched_burst_cache_lifetime;
+#ifdef CONFIG_SMP
+extern u8   __read_mostly sched_burst_capacity_scale;
+#endif
 
 extern u8   effective_prio_bore(struct task_struct *p);
 extern void update_curr_bore(struct task_struct *p, u64 delta_exec);

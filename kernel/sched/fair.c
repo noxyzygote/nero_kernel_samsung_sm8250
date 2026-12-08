@@ -896,7 +896,8 @@ static s64 entity_lag(struct cfs_rq *cfs_rq, struct sched_entity *se, u64 avrunt
 	vlag = avruntime - se->vruntime;
 	limit = calc_delta_fair(max_slice, se);
 #ifdef CONFIG_SCHED_BORE
-	limit >>= !!sched_bore;
+	if (static_branch_likely(&sched_bore_key))
+		limit >>= 1;
 #endif /* CONFIG_SCHED_BORE */
 
 	return clamp(vlag, -limit, limit);
@@ -1150,7 +1151,7 @@ static inline void set_protect_slice(struct cfs_rq *cfs_rq, struct sched_entity 
 {
 #ifdef CONFIG_SCHED_BORE
 	u64 slice = sysctl_sched_base_slice;
-	bool run_to_parity = likely(sched_bore) ?
+	bool run_to_parity = static_branch_likely(&sched_bore_key) ?
 		sched_feat(RUN_TO_PARITY_BORE) : sched_feat(RUN_TO_PARITY);
 #else /* !CONFIG_SCHED_BORE */
 	u64 slice = normalized_sysctl_sched_base_slice;
@@ -1241,9 +1242,9 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 
 	if (curr && protect && protect_slice(curr))
 #ifdef CONFIG_SCHED_BORE
-		if (!entity_is_task(curr) ||
-		    !task_of(curr)->bore.futex_waiting ||
-		    unlikely(!sched_bore))
+		if (!static_branch_likely(&sched_bore_key) ||
+		    !entity_is_task(curr) ||
+		    !task_of(curr)->bore.futex_waiting)
 #endif /* CONFIG_SCHED_BORE */
 			return curr;
 
@@ -5143,26 +5144,23 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	}
 
 #ifdef CONFIG_SCHED_BORE
-	if (entity_is_task(se) &&
-	    likely(sched_bore) &&
-	    task_of(se)->bore.futex_waiting)
-		goto vslice_found;
-#endif /* CONFIG_SCHED_BORE */
-	vslice = calc_delta_fair(se->slice, se);
-#ifdef CONFIG_SCHED_BORE
-	if (likely(sched_bore))
+	if (static_branch_likely(&sched_bore_key)) {
+		if (entity_is_task(se) && task_of(se)->bore.futex_waiting)
+			goto vslice_found;
+		vslice = calc_delta_fair(se->slice, se);
 		vslice >>= !!(flags & (ENQUEUE_INITIAL | ENQUEUE_WAKEUP));
-	else
+	} else {
 #endif /* CONFIG_SCHED_BORE */
-	/*
-	 * When joining the competition; the exisiting tasks will be,
-	 * on average, halfway through their slice, as such start tasks
-	 * off with half a slice to ease into the competition.
-	 */
-	if (sched_feat(PLACE_DEADLINE_INITIAL) && (flags & ENQUEUE_INITIAL))
-		vslice /= 2;
-
+		vslice = calc_delta_fair(se->slice, se);
+		/*
+		 * When joining the competition; the exisiting tasks will be,
+		 * on average, halfway through their slice, as such start tasks
+		 * off with half a slice to ease into the competition.
+		 */
+		if (sched_feat(PLACE_DEADLINE_INITIAL) && (flags & ENQUEUE_INITIAL))
+			vslice /= 2;
 #ifdef CONFIG_SCHED_BORE
+	}
 vslice_found:
 #endif /* CONFIG_SCHED_BORE */
 	/*
@@ -6534,7 +6532,8 @@ requeue_delayed_entity(struct sched_entity *se, int flags)
 
 	if (update_entity_lag(cfs_rq, se)) {
 #ifdef CONFIG_SCHED_BORE
-		flags = likely(sched_bore) ? (flags | ENQUEUE_WAKEUP) : 0;
+		flags = static_branch_likely(&sched_bore_key) ?
+			(flags | ENQUEUE_WAKEUP) : 0;
 #else
 		flags = 0;
 #endif /* CONFIG_SCHED_BORE */
