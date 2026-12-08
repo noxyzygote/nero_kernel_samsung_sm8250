@@ -332,6 +332,10 @@ print_task(struct seq_file *m, struct rq *rq, struct task_struct *p)
 		SPLIT_NS(p->se.sum_exec_runtime),
 		SPLIT_NS(schedstat_val_or_zero(p->se.statistics.sum_sleep_runtime)));
 
+#ifdef CONFIG_SCHED_BORE
+	SEQ_printf(m, " %2d", p->bore.score);
+#endif /* CONFIG_SCHED_BORE */
+
 #ifdef CONFIG_NUMA_BALANCING
 	SEQ_printf(m, " %d %d", task_node(p), task_numa_group_id(p));
 #endif
@@ -572,11 +576,13 @@ do {									\
 	SEQ_printf(m, "\n");
 }
 
+#if !defined(CONFIG_SCHED_BORE)
 static const char *sched_tunable_scaling_names[] = {
 	"none",
 	"logaritmic",
 	"linear"
 };
+#endif /* !CONFIG_SCHED_BORE */
 
 static void sched_debug_header(struct seq_file *m)
 {
@@ -615,14 +621,19 @@ static void sched_debug_header(struct seq_file *m)
 	SEQ_printf(m, "  .%-40s: %Ld\n", #x, (long long)(x))
 #define PN(x) \
 	SEQ_printf(m, "  .%-40s: %Ld.%06ld\n", #x, SPLIT_NS(x))
+#ifdef CONFIG_SCHED_BORE
+	PN(sysctl_sched_min_base_slice);
+#endif /* CONFIG_SCHED_BORE */
 	PN(sysctl_sched_base_slice);
 #undef PN
 #undef P
 
+#if !defined(CONFIG_SCHED_BORE)
 	SEQ_printf(m, "  .%-40s: %d (%s)\n",
 		"sysctl_sched_tunable_scaling",
 		sysctl_sched_tunable_scaling,
 		sched_tunable_scaling_names[sysctl_sched_tunable_scaling]);
+#endif /* !CONFIG_SCHED_BORE */
 	SEQ_printf(m, "\n");
 }
 
@@ -822,6 +833,9 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
 		   "nr_involuntary_switches", (long long)p->nivcsw);
 
 	P(se.load.weight);
+#ifdef CONFIG_SCHED_BORE
+	P(bore.score);
+#endif /* CONFIG_SCHED_BORE */
 #ifdef CONFIG_SMP
 	P(se.avg.load_sum);
 	P(se.avg.runnable_sum);

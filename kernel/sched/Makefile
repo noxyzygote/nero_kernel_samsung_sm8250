@@ -18,6 +18,7 @@ endif
 
 obj-y += core.o loadavg.o clock.o cputime.o
 obj-y += idle.o fair.o rt.o deadline.o
+obj-$(CONFIG_SCHED_BORE) += bore.o
 obj-y += wait.o wait_bit.o swait.o completion.o
 obj-y += fie.o
 
