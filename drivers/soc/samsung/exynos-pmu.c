@@ -101,15 +101,9 @@ struct regmap *exynos_get_pmu_regmap(void)
 {
 	struct device_node *np = of_find_matching_node(NULL,
 						      exynos_pmu_of_device_ids);
-	struct regmap *regmap;
-
-	if (!np)
-		return ERR_PTR(-ENODEV);
-
-	regmap = syscon_node_to_regmap(np);
-	of_node_put(np);
-
-	return regmap;
+	if (np)
+		return syscon_node_to_regmap(np);
+	return ERR_PTR(-ENODEV);
 }
 EXPORT_SYMBOL_GPL(exynos_get_pmu_regmap);
 

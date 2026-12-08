@@ -107,21 +107,14 @@ static int gdsc_hwctrl(struct gdsc *sc, bool en)
 static int gdsc_poll_status(struct gdsc *sc, enum gdsc_status status)
 {
 	ktime_t start;
-	int ret;
 
 	start = ktime_get();
 	do {
-		ret = gdsc_check_status(sc, status);
-		if (ret < 0)
-			return ret;
-		if (ret)
+		if (gdsc_check_status(sc, status))
 			return 0;
 	} while (ktime_us_delta(ktime_get(), start) < TIMEOUT_US);
 
-	ret = gdsc_check_status(sc, status);
-	if (ret < 0)
-		return ret;
-	if (ret)
+	if (gdsc_check_status(sc, status))
 		return 0;
 
 	return -ETIMEDOUT;
@@ -429,7 +422,7 @@ void gdsc_unregister(struct gdsc_desc *desc)
 	size_t num = desc->num;
 
 	/* Remove subdomains */
-	for (i = num - 1; i >= 0; i--) {
+	for (i = 0; i < num; i++) {
 		if (!scs[i])
 			continue;
 		if (scs[i]->parent)

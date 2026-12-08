@@ -472,7 +472,8 @@ void iptunnel_xmit(struct sock *sk, struct rtable *rt, struct sk_buff *skb,
 struct metadata_dst *iptunnel_metadata_reply(struct metadata_dst *md,
 					     gfp_t flags);
 
-static inline unsigned int ip_tunnel_limit_headroom(unsigned int headroom)
+static inline void ip_tunnel_adj_headroom(struct net_device *dev,
+					  unsigned int headroom)
 {
 	/* we must cap headroom to some upperlimit, else pskb_expand_head
 	 * will overflow header offsets in skb_headers_offset_update().
@@ -481,14 +482,6 @@ static inline unsigned int ip_tunnel_limit_headroom(unsigned int headroom)
 
 	if (headroom > max_allowed)
 		headroom = max_allowed;
-
-	return headroom;
-}
-
-static inline void ip_tunnel_adj_headroom(struct net_device *dev,
-					  unsigned int headroom)
-{
-	headroom = ip_tunnel_limit_headroom(headroom);
 
 	if (headroom > READ_ONCE(dev->needed_headroom))
 		WRITE_ONCE(dev->needed_headroom, headroom);

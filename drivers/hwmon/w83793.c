@@ -1964,9 +1964,7 @@ exit_remove:
 	i2c_unregister_device(data->lm75[0]);
 	i2c_unregister_device(data->lm75[1]);
 free_mem:
-	mutex_lock(&watchdog_data_mutex);
-	kref_put(&data->kref, w83793_release_resources);
-	mutex_unlock(&watchdog_data_mutex);
+	kfree(data);
 exit:
 	return err;
 }

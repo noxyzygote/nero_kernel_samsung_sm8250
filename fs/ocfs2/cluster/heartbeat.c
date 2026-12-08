@@ -403,7 +403,7 @@ static void o2hb_nego_timeout(struct work_struct *work)
 	if (reg->hr_last_hb_status)
 		return;
 
-	o2hb_fill_node_map(live_node_bitmap, O2NM_MAX_NODES);
+	o2hb_fill_node_map(live_node_bitmap, sizeof(live_node_bitmap));
 	/* lowest node as master node to make negotiate decision. */
 	master_node = find_next_bit(live_node_bitmap, O2NM_MAX_NODES, 0);
 
@@ -1112,7 +1112,7 @@ static int o2hb_do_disk_heartbeat(struct o2hb_region *reg)
 	 * If a node is not configured but is in the livemap, we still need
 	 * to read the slot so as to be able to remove it from the livemap.
 	 */
-	o2hb_fill_node_map(live_node_bitmap, O2NM_MAX_NODES);
+	o2hb_fill_node_map(live_node_bitmap, sizeof(live_node_bitmap));
 	i = -1;
 	while ((i = find_next_bit(live_node_bitmap,
 				  O2NM_MAX_NODES, i + 1)) < O2NM_MAX_NODES) {
@@ -1521,48 +1521,27 @@ int o2hb_init(void)
 	return o2hb_debug_init();
 }
 
-static void __o2hb_fill_node_map(unsigned long *map, unsigned int bits)
+/* if we're already in a callback then we're already serialized by the sem */
+static void o2hb_fill_node_map_from_callback(unsigned long *map,
+					     unsigned bytes)
 {
-	bitmap_copy(map, o2hb_live_node_bitmap, bits);
-}
+	BUG_ON(bytes < (BITS_TO_LONGS(O2NM_MAX_NODES) * sizeof(unsigned long)));
 
-void o2hb_callback_read_lock(void)
-{
-	down_read(&o2hb_callback_sem);
-}
-
-void o2hb_callback_read_unlock(void)
-{
-	up_read(&o2hb_callback_sem);
-}
-
-void o2hb_synchronize_callbacks(void)
-{
-	down_write(&o2hb_callback_sem);
-	up_write(&o2hb_callback_sem);
-}
-
-/*
- * Callers must already hold o2hb_callback_sem for read or write so the copy
- * stays serialized with callback delivery.
- */
-void o2hb_fill_node_map_locked(unsigned long *map, unsigned int bits)
-{
-	spin_lock(&o2hb_live_lock);
-	__o2hb_fill_node_map(map, bits);
-	spin_unlock(&o2hb_live_lock);
+	memcpy(map, &o2hb_live_node_bitmap, bytes);
 }
 
 /*
  * get a map of all nodes that are heartbeating in any regions
  */
-void o2hb_fill_node_map(unsigned long *map, unsigned int bits)
+void o2hb_fill_node_map(unsigned long *map, unsigned bytes)
 {
 	/* callers want to serialize this map and callbacks so that they
 	 * can trust that they don't miss nodes coming to the party */
-	o2hb_callback_read_lock();
-	o2hb_fill_node_map_locked(map, bits);
-	o2hb_callback_read_unlock();
+	down_read(&o2hb_callback_sem);
+	spin_lock(&o2hb_live_lock);
+	o2hb_fill_node_map_from_callback(map, bytes);
+	spin_unlock(&o2hb_live_lock);
+	up_read(&o2hb_callback_sem);
 }
 EXPORT_SYMBOL_GPL(o2hb_fill_node_map);
 
@@ -2607,7 +2586,7 @@ int o2hb_check_node_heartbeating_no_sem(u8 node_num)
 	unsigned long testing_map[BITS_TO_LONGS(O2NM_MAX_NODES)];
 
 	spin_lock(&o2hb_live_lock);
-	__o2hb_fill_node_map(testing_map, O2NM_MAX_NODES);
+	o2hb_fill_node_map_from_callback(testing_map, sizeof(testing_map));
 	spin_unlock(&o2hb_live_lock);
 	if (!test_bit(node_num, testing_map)) {
 		mlog(ML_HEARTBEAT,
@@ -2624,7 +2603,7 @@ int o2hb_check_node_heartbeating_from_callback(u8 node_num)
 {
 	unsigned long testing_map[BITS_TO_LONGS(O2NM_MAX_NODES)];
 
-	o2hb_fill_node_map_locked(testing_map, O2NM_MAX_NODES);
+	o2hb_fill_node_map_from_callback(testing_map, sizeof(testing_map));
 	if (!test_bit(node_num, testing_map)) {
 		mlog(ML_HEARTBEAT,
 		     "node (%u) does not have heartbeating enabled.\n",

@@ -99,7 +99,6 @@ static int __tb_xdomain_response(struct tb_ctl *ctl, const void *response,
 				 size_t size, enum tb_cfg_pkg_type type)
 {
 	struct tb_cfg_request *req;
-	int ret;
 
 	req = tb_cfg_request_alloc();
 	if (!req)
@@ -111,11 +110,7 @@ static int __tb_xdomain_response(struct tb_ctl *ctl, const void *response,
 	req->request_size = size;
 	req->request_type = type;
 
-	ret = tb_cfg_request(ctl, req, response_ready, req);
-	if (ret)
-		tb_cfg_request_put(req);
-
-	return ret;
+	return tb_cfg_request(ctl, req, response_ready, req);
 }
 
 /**
@@ -486,8 +481,7 @@ static void tb_xdp_handle_request(struct work_struct *work)
 
 	mutex_lock(&tb->lock);
 	if (tb->root_switch)
-		uuid = kmemdup(tb->root_switch->uuid, sizeof(*uuid),
-			       GFP_KERNEL);
+		uuid = tb->root_switch->uuid;
 	else
 		uuid = NULL;
 	mutex_unlock(&tb->lock);
@@ -535,7 +529,6 @@ static void tb_xdp_handle_request(struct work_struct *work)
 	}
 
 out:
-	kfree(uuid);
 	kfree(xw->pkg);
 	kfree(xw);
 }
@@ -1299,9 +1292,6 @@ static struct tb_xdomain *switch_find_xdomain(struct tb_switch *sw,
 	const struct tb_xdomain_lookup *lookup)
 {
 	int i;
-
-	if (!sw)
-		return NULL;
 
 	for (i = 1; i <= sw->config.max_port_number; i++) {
 		struct tb_port *port = &sw->ports[i];

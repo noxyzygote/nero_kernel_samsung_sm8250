@@ -625,25 +625,15 @@ xilinx_axidma_alloc_tx_segment(struct xilinx_dma_chan *chan)
 	return segment;
 }
 
-static void xilinx_dma_clean_hw_desc(struct xilinx_dma_chan *chan,
-				     struct xilinx_axidma_tx_segment *segment)
+static void xilinx_dma_clean_hw_desc(struct xilinx_axidma_desc_hw *hw)
 {
-	dma_addr_t next;
-	u32 i;
+	u32 next_desc = hw->next_desc;
+	u32 next_desc_msb = hw->next_desc_msb;
 
-	/*
-	 * Restore the buffer descriptor's next descriptor pointer to the value
-	 * set up in xilinx_dma_alloc_chan_resources(). Otherwise using the DMA
-	 * in cyclic mode leaves the next descriptor pointer altered and
-	 * prevents subsequent non-cyclic transfers.
-	 */
-	i = segment - chan->seg_v;
-	next = chan->seg_p +
-	       sizeof(*chan->seg_v) * ((i + 1) % XILINX_DMA_NUM_DESCS);
+	memset(hw, 0, sizeof(struct xilinx_axidma_desc_hw));
 
-	memset(&segment->hw, 0, sizeof(segment->hw));
-	segment->hw.next_desc = lower_32_bits(next);
-	segment->hw.next_desc_msb = upper_32_bits(next);
+	hw->next_desc = next_desc;
+	hw->next_desc_msb = next_desc_msb;
 }
 
 /**
@@ -654,7 +644,7 @@ static void xilinx_dma_clean_hw_desc(struct xilinx_dma_chan *chan,
 static void xilinx_dma_free_tx_segment(struct xilinx_dma_chan *chan,
 				struct xilinx_axidma_tx_segment *segment)
 {
-	xilinx_dma_clean_hw_desc(chan, segment);
+	xilinx_dma_clean_hw_desc(&segment->hw);
 
 	list_add_tail(&segment->node, &chan->free_seg_list);
 }
@@ -767,9 +757,9 @@ static void xilinx_dma_free_descriptors(struct xilinx_dma_chan *chan)
 
 	spin_lock_irqsave(&chan->lock, flags);
 
+	xilinx_dma_free_desc_list(chan, &chan->pending_list);
 	xilinx_dma_free_desc_list(chan, &chan->done_list);
 	xilinx_dma_free_desc_list(chan, &chan->active_list);
-	xilinx_dma_free_desc_list(chan, &chan->pending_list);
 
 	spin_unlock_irqrestore(&chan->lock, flags);
 }

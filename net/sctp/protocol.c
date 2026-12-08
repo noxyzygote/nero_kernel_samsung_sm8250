@@ -1200,18 +1200,12 @@ static void sctp_v4_protosw_exit(void)
 
 static int sctp_v4_add_protocol(void)
 {
-	int ret;
-
 	/* Register notifier for inet address additions/deletions. */
-	ret = register_inetaddr_notifier(&sctp_inetaddr_notifier);
-	if (ret)
-		return ret;
+	register_inetaddr_notifier(&sctp_inetaddr_notifier);
 
 	/* Register SCTP with inet layer.  */
-	if (inet_add_protocol(&sctp_protocol, IPPROTO_SCTP) < 0) {
-		unregister_inetaddr_notifier(&sctp_inetaddr_notifier);
+	if (inet_add_protocol(&sctp_protocol, IPPROTO_SCTP) < 0)
 		return -EAGAIN;
-	}
 
 	return 0;
 }

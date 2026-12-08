@@ -350,8 +350,7 @@ static int bfs_fill_super(struct super_block *s, void *data, int silent)
 	mutex_init(&info->bfs_lock);
 	s->s_fs_info = info;
 
-	if (!sb_set_blocksize(s, BFS_BSIZE))
-		goto out;
+	sb_set_blocksize(s, BFS_BSIZE);
 
 	sbh = sb_bread(s, 0);
 	if (!sbh)

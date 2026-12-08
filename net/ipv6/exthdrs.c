@@ -443,7 +443,7 @@ looped_back:
 	hdr->segments_left--;
 	addr = hdr->segments + hdr->segments_left;
 
-	skb_push(skb, -skb_network_offset(skb));
+	skb_push(skb, sizeof(struct ipv6hdr));
 
 	if (skb->ip_summed == CHECKSUM_COMPLETE)
 		seg6_update_csum(skb);
@@ -469,7 +469,7 @@ looped_back:
 		}
 		ipv6_hdr(skb)->hop_limit--;
 
-		skb_pull(skb, skb_transport_offset(skb));
+		skb_pull(skb, sizeof(struct ipv6hdr));
 		goto looped_back;
 	}
 

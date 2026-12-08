@@ -106,8 +106,10 @@ static int drr_change_class(struct Qdisc *sch, u32 classid, u32 parentid,
 			}
 		}
 
+		sch_tree_lock(sch);
 		if (tb[TCA_DRR_QUANTUM])
-			WRITE_ONCE(cl->quantum, quantum);
+			cl->quantum = quantum;
+		sch_tree_unlock(sch);
 
 		return 0;
 	}
@@ -256,7 +258,7 @@ static int drr_dump_class(struct Qdisc *sch, unsigned long arg,
 	nest = nla_nest_start_noflag(skb, TCA_OPTIONS);
 	if (nest == NULL)
 		goto nla_put_failure;
-	if (nla_put_u32(skb, TCA_DRR_QUANTUM, READ_ONCE(cl->quantum)))
+	if (nla_put_u32(skb, TCA_DRR_QUANTUM, cl->quantum))
 		goto nla_put_failure;
 	return nla_nest_end(skb, nest);
 
@@ -373,7 +375,7 @@ static int drr_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 
 	if (cl->qdisc->q.qlen == 1) {
 		list_add_tail(&cl->alist, &q->active);
-		WRITE_ONCE(cl->deficit, READ_ONCE(cl->quantum));
+		WRITE_ONCE(cl->deficit, cl->quantum);
 	}
 
 	qdisc_qstats_backlog_inc(sch, skb);
@@ -413,7 +415,8 @@ static struct sk_buff *drr_dequeue(struct Qdisc *sch)
 			sch->q.qlen--;
 			return skb;
 		}
-		WRITE_ONCE(cl->deficit, cl->deficit + READ_ONCE(cl->quantum));
+
+		WRITE_ONCE(cl->deficit, cl->deficit + cl->quantum);
 		list_move_tail(&cl->alist, &q->active);
 	}
 out:

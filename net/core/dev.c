@@ -2513,7 +2513,7 @@ int __netif_set_xps_queue(struct net_device *dev, const unsigned long *mask,
 		dev = netdev_get_tx_queue(dev, index)->sb_dev ? : dev;
 
 		tc = netdev_txq_to_tc(dev, index);
-		if (tc < 0 || tc >= num_tc)
+		if (tc < 0)
 			return -EINVAL;
 	}
 
@@ -8326,7 +8326,7 @@ int dev_change_tx_queue_len(struct net_device *dev, unsigned long new_len)
 	unsigned int orig_len = dev->tx_queue_len;
 	int res;
 
-	if (new_len > S16_MAX)
+	if (new_len != (unsigned int)new_len)
 		return -ERANGE;
 
 	if (new_len != orig_len) {

@@ -70,8 +70,7 @@ snd_seq_oss_read(struct seq_oss_devinfo *dp, char __user *buf, int count)
 			break;
 		}
 		ev_len = ev_length(&rec);
-		if (count < ev_len) {
-			err = -EINVAL;
+		if (ev_len < count) {
 			snd_seq_oss_readq_unlock(readq, flags);
 			break;
 		}

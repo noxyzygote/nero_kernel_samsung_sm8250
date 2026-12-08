@@ -5921,14 +5921,14 @@ static int fg_gen4_parse_child_nodes_dt(struct fg_gen4_chip *chip)
 		if (rc < 0) {
 			dev_err(fg->dev, "reg not specified in node %s, rc=%d\n",
 				child->full_name, rc);
-			goto out;
+			return rc;
 		}
 
 		rc = fg_read(fg, base + PERPH_SUBTYPE_REG, &subtype, 1);
 		if (rc < 0) {
 			dev_err(fg->dev, "Couldn't read subtype for base %d, rc=%d\n",
 				base, rc);
-			goto out;
+			return rc;
 		}
 
 		switch (subtype) {
@@ -5947,16 +5947,11 @@ static int fg_gen4_parse_child_nodes_dt(struct fg_gen4_chip *chip)
 		default:
 			dev_err(fg->dev, "Invalid peripheral subtype 0x%x\n",
 				subtype);
-			rc = -ENXIO;
-			goto out;
+			return -ENXIO;
 		}
 	}
 
 	return 0;
-
-out:
-	of_node_put(child);
-	return rc;
 }
 
 #define DEFAULT_CUTOFF_VOLT_MV		3100
