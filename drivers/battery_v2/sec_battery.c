@@ -4155,16 +4155,16 @@ static void sec_bat_get_temperature_info(
 	sec_bat_calc_unknown_wpc_temp(battery, &batt_temp, wpc_temp, usb_temp);
 #endif
 
-	battery->temperature = 300;
-	battery->usb_temp = 300;
-	battery->chg_temp = 300;
+	battery->temperature = batt_temp;
+	battery->usb_temp = usb_temp;
+	battery->chg_temp = chg_temp;
 #if defined(CONFIG_DIRECT_CHARGING)
-	battery->dchg_temp = 300;
+	battery->dchg_temp = dchg_temp;
 #endif
-	battery->wpc_temp = 300;
-	battery->sub_bat_temp = 300;
-	battery->slave_chg_temp = 300;
-	battery->blkt_temp = 300;
+	battery->wpc_temp = wpc_temp;
+	battery->sub_bat_temp = sub_bat_temp;
+	battery->slave_chg_temp = slave_temp;
+	battery->blkt_temp = blkt_temp;
 
 #if defined(CONFIG_SEC_FACTORY)
 	if (battery->pdata->usb_temp_check_type) {
