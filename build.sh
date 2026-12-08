@@ -60,7 +60,7 @@ make O=out ARCH=arm64 olddefconfig
 
 echo -e "\n${YELLOW}Starting compilation...${NC}\n"
 
-make -j$(nproc --all) O=out ARCH=arm64 \
+make -j1 O=out ARCH=arm64 \
     CC=clang LD=ld.lld AS=llvm-as AR=llvm-ar NM=llvm-nm \
     OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
     CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
