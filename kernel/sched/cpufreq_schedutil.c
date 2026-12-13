@@ -1023,27 +1023,28 @@ static int sugov_init(struct cpufreq_policy *policy)
 
 	/*
 	 * The rate limit only delays frequency reductions (frequency-invariant
-	 * util). Let the prime core drop faster after bursts, it is the least
-	 * efficient one.
+	 * util). Keep big cores steady across short frame dips while letting
+	 * the prime core drop quickly from its least efficient OPPs after bursts.
 	 */
 	if (policy->cpu == 4)
-		tunables->rate_limit_us = 4000;
+		tunables->rate_limit_us = 3000;
 	else if (policy->cpu == 7)
-		tunables->rate_limit_us = 2000;
+		tunables->rate_limit_us = 1500;
 	else
 		tunables->rate_limit_us = 1000;
 
 	/*
 	 * Reference response (decay model, HALFLIFE_8): little ~4ms, big ~20ms,
-	 * prime ~39ms. Resulting util multipliers: little 1.0x, big 0.8x,
-	 * prime 1.5x (was ~1.95x with 20ms).
+	 * prime ~39ms. Resulting util multipliers: little ~1.0x, big ~1.0x
+	 * (removes the 0.8x handicap so UI/game bursts stay responsive on big
+	 * cores), prime ~1.22x (avoids slamming top OPPs on moderate loads).
 	 */
 	if (policy->cpu == 0)
 		tunables->response_time_ms = 4;
 	else if (policy->cpu == 4)
-		tunables->response_time_ms = 25;
+		tunables->response_time_ms = 20;
 	else if (policy->cpu == 7)
-		tunables->response_time_ms = 26;
+		tunables->response_time_ms = 32;
 	else
 		tunables->response_time_ms = sugov_calc_freq_response_ms(sg_policy);
 

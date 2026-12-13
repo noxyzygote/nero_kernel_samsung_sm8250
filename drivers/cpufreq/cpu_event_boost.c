@@ -25,6 +25,8 @@ enum {
 	MAX_BOOST
 };
 
+#define INPUT_BOOST_COALESCE_MS 25
+
 struct boost_drv {
 	struct delayed_work input_unboost;
 	struct delayed_work max_unboost;
@@ -32,6 +34,7 @@ struct boost_drv {
 	struct notifier_block msm_drm_notif;
 	wait_queue_head_t boost_waitq;
 	atomic_long_t max_boost_expires;
+	unsigned long last_input_jiffies;
 	unsigned long state;
 };
 
@@ -89,13 +92,24 @@ static void update_online_cpu_policy(void)
 
 static void __cpu_input_boost_kick(struct boost_drv *b)
 {
+	unsigned long now = jiffies;
+
 	if (test_bit(SCREEN_OFF, &b->state))
 		return;
 
+	/* Coalesce high-rate touchscreen packets to avoid timer lock churn */
+	if (test_bit(INPUT_BOOST, &b->state) &&
+	    time_before(now, READ_ONCE(b->last_input_jiffies) +
+			msecs_to_jiffies(INPUT_BOOST_COALESCE_MS)))
+		return;
+
+	WRITE_ONCE(b->last_input_jiffies, now);
 	set_bit(INPUT_BOOST, &b->state);
 	if (!mod_delayed_work(system_unbound_wq, &b->input_unboost,
-			      msecs_to_jiffies(CONFIG_INPUT_BOOST_DURATION_MS)))
+			      msecs_to_jiffies(CONFIG_INPUT_BOOST_DURATION_MS))) {
+		set_bit(INPUT_BOOST, &b->state);
 		wake_up(&b->boost_waitq);
+	}
 }
 
 void cpu_input_boost_kick(void)
@@ -126,8 +140,10 @@ static void __cpu_event_boost_kick_max(struct boost_drv *b,
 
 	set_bit(MAX_BOOST, &b->state);
 	if (!mod_delayed_work(system_unbound_wq, &b->max_unboost,
-			      boost_jiffies))
+			      boost_jiffies)) {
+		set_bit(MAX_BOOST, &b->state);
 		wake_up(&b->boost_waitq);
+	}
 }
 
 void cpu_event_boost_kick_max(unsigned int duration_ms)
@@ -188,30 +204,28 @@ static int cpu_notifier_cb(struct notifier_block *nb, unsigned long action,
 {
 	struct boost_drv *b = container_of(nb, typeof(*b), cpu_notif);
 	struct cpufreq_policy *policy = data;
+	unsigned int boost_freq;
 
 	if (action != CPUFREQ_ADJUST)
 		return NOTIFY_OK;
 
-	/* Unboost when the screen is off */
-	if (test_bit(SCREEN_OFF, &b->state)) {
-		policy->min = policy->cpuinfo.min_freq;
+	/* Do not apply boosts when the screen is off */
+	if (test_bit(SCREEN_OFF, &b->state))
 		return NOTIFY_OK;
-	}
 
-	/* Boost CPU to max frequency for max boost */
+	/* Boost CPU for max boost without clobbering user_policy.min */
 	if (test_bit(MAX_BOOST, &b->state)) {
-		policy->min = get_max_boost_freq(policy);
+		boost_freq = get_max_boost_freq(policy);
+		if (boost_freq > policy->min)
+			policy->min = boost_freq;
 		return NOTIFY_OK;
 	}
 
-	/*
-	 * Boost to policy->max if the boost frequency is higher. When
-	 * unboosting, set policy->min to the absolute min freq for the CPU.
-	 */
-	if (test_bit(INPUT_BOOST, &b->state))
-		policy->min = get_input_boost_freq(policy);
-	else
-		policy->min = policy->cpuinfo.min_freq;
+	if (test_bit(INPUT_BOOST, &b->state)) {
+		boost_freq = get_input_boost_freq(policy);
+		if (boost_freq > policy->min)
+			policy->min = boost_freq;
+	}
 
 	return NOTIFY_OK;
 }

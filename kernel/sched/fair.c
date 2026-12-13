@@ -4800,7 +4800,9 @@ static inline int util_fits_cpu(unsigned long util,
 	 * the time.
 	 */
 	capacity_orig = capacity_orig_of(cpu);
-	capacity_orig_thermal = capacity_orig; // FIXME: thermal_pressure
+	capacity_orig_thermal = thermal_load_avg(cpu_rq(cpu));
+	capacity_orig_thermal = capacity_orig > capacity_orig_thermal ?
+				capacity_orig - capacity_orig_thermal : 1;
 
 	/*
 	 * We want to force a task to fit a cpu as implied by uclamp_max.
@@ -10049,7 +10051,6 @@ static void update_cpu_capacity(struct sched_domain *sd, int cpu)
 	unsigned long max_capacity;
 	int max_cap_cpu;
 	unsigned long flags;
-	u64 limit;
 
 	rq->cpu_capacity_orig = capacity;
 
@@ -10084,33 +10085,16 @@ skip_unlock: __attribute__ ((unused));
 	rq->cpu_capacity = capacity;
 
 	/*
-	 * Calculate the util at which the task must be considered a misfit.
+	 * Calculate the util at which a task is considered a misfit using the
+	 * standard 80% capacity margin (1024 / 1280).
 	 *
-	 * We must ensure that a task experiences the same ramp-up time to
-	 * reach max performance point of the system regardless of the CPU it
-	 * is running on (due to invariance, time will stretch and task will
-	 * take longer to achieve the same util value compared to a task
-	 * running on a big CPU) and a delay in misfit migration which depends
-	 * on TICK doesn't end up hurting it as it can happen after we would
-	 * have crossed this threshold.
-	 *
-	 * To ensure that invariance is taken into account, we don't scale time
-	 * and use it as-is, approximate_util_avg() will then let us know the
-	 * our threshold.
-	 *
-	 * Multiply approximate runtime of dynamic capacity by 1024 (the PELT
-	 * period constant) rather than USEC_PER_MSEC (1000) for accurate
-	 * period-to-microsecond conversion. Each iteration of approximate_runtime()
-	 * advances by delta = 1024 PELT units ~ 1024 us.
-	 *
-	 * On very slow or heavily throttled CPUs, the ramp-up time can be shorter
-	 * than one tick interval, which would cause limit to wrap to a huge u64
-	 * value and make fits_capacity_threshold incorrectly equal to
-	 * SCHED_CAPACITY_SCALE. So, add a safe subtraction.
+	 * With PELT HALFLIFE_8 and HZ=300 (TICK_USEC=3333), subtracting a full
+	 * tick from approximate_runtime(capacity) collapses Silver's threshold
+	 * to ~22% (or 0 under minor RT/IRQ pressure), pushing light tasks onto
+	 * power-hungry big cores. A direct 80% margin scales linearly across
+	 * all clusters and degrades smoothly under thermal throttling.
 	 */
-	limit = approximate_runtime(capacity) * 1024ULL;
-	lsub_positive(&limit, TICK_USEC);	/* sd->balance_interval is more accurate */
-	rq->fits_capacity_threshold = approximate_util_avg(0, limit);
+	rq->fits_capacity_threshold = (capacity * SCHED_CAPACITY_SCALE) / 1280;
 
 	sdg->sgc->capacity = capacity;
 	sdg->sgc->min_capacity = capacity;

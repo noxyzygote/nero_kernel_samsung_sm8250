@@ -239,13 +239,13 @@ if CPU_EVENT_BOOST
 
 config INPUT_BOOST_DURATION_MS
 	int "Input boost duration"
-	default "300"
+	default "100"
 	help
 	  Input boost duration in milliseconds.
 
 config WAKE_BOOST_DURATION_MS
 	int "Wake boost duration"
-	default "1000"
+	default "500"
 	help
 	  Wake boost duration in milliseconds.
 
@@ -257,7 +257,7 @@ config INPUT_BOOST_FREQ_LP
 
 config INPUT_BOOST_FREQ_PERF
 	int "Performance cluster boost freq"
-	default "825600"
+	default "1056000"
 	help
 	  Input boost frequency for the performance CPU cluster.
 
@@ -269,13 +269,13 @@ config INPUT_BOOST_FREQ_PERFP
 
 config MAX_BOOST_FREQ_LP
 	int "Low-power cluster max-boost freq"
-	default "1804800"
+	default "1612800"
 	help
 	  Max-boost frequency for the low-power CPU cluster.
 
 config MAX_BOOST_FREQ_PERF
 	int "Performance cluster max-boost freq"
-	default "0"
+	default "1574400"
 	help
 	  Max-boost frequency for the performance CPU cluster.
 
