@@ -2681,9 +2681,20 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
 	 */
 	fpin = maybe_unlock_mmap_for_io(vmf, fpin);
 	ra_pages = min_t(unsigned int, ra->ra_pages, mmap_readaround_limit);
-	ra->start = max_t(long, 0, offset - ra_pages / 2);
-	ra->size = ra_pages;
-	ra->async_size = ra_pages / 4;
+	if (vmf->vma->vm_flags & VM_EXEC) {
+		pgoff_t vma_start = vmf->vma->vm_pgoff;
+		pgoff_t vma_end = vma_start + vma_pages(vmf->vma);
+		pgoff_t start = max_t(long, vma_start, offset - ra_pages / 2);
+
+		ra->start = start;
+		ra->size = min_t(unsigned long, ra_pages,
+				 vma_end > start ? vma_end - start : 1);
+		ra->async_size = 0;
+	} else {
+		ra->start = max_t(long, 0, offset - ra_pages / 2);
+		ra->size = ra_pages;
+		ra->async_size = ra_pages / 4;
+	}
 	ra_submit(ra, mapping, file);
 	return fpin;
 }
@@ -2706,9 +2717,11 @@ static struct file *do_async_mmap_readahead(struct vm_fault *vmf,
 	/* If we don't want any read-ahead, don't bother */
 	if (vmf->vma->vm_flags & VM_RAND_READ || !ra->ra_pages)
 		return fpin;
-	mmap_miss = READ_ONCE(ra->mmap_miss);
-	if (mmap_miss)
-		WRITE_ONCE(ra->mmap_miss, --mmap_miss);
+	if (likely(!PageLocked(page))) {
+		mmap_miss = READ_ONCE(ra->mmap_miss);
+		if (mmap_miss)
+			WRITE_ONCE(ra->mmap_miss, --mmap_miss);
+	}
 	if (PageReadahead(page)) {
 		fpin = maybe_unlock_mmap_for_io(vmf, fpin);
 		page_cache_async_readahead(mapping, ra, file,
@@ -2872,10 +2885,12 @@ void filemap_map_pages(struct vm_fault *vmf,
 	struct file *file = vmf->vma->vm_file;
 	struct address_space *mapping = file->f_mapping;
 	pgoff_t last_pgoff = start_pgoff;
-	unsigned long max_idx;
+	unsigned long max_idx = 0;
 	XA_STATE(xas, &mapping->i_pages, start_pgoff);
 	struct page *head, *page;
-	unsigned int mmap_miss = READ_ONCE(file->f_ra.mmap_miss);
+	unsigned int orig_mmap_miss, mmap_miss;
+
+	orig_mmap_miss = mmap_miss = READ_ONCE(file->f_ra.mmap_miss);
 
 	rcu_read_lock();
 	xas_for_each(&xas, page, end_pgoff) {
@@ -2906,11 +2921,12 @@ void filemap_map_pages(struct vm_fault *vmf,
 		if (page->mapping != mapping || !PageUptodate(page))
 			goto unlock;
 
-		max_idx = DIV_ROUND_UP(i_size_read(mapping->host), PAGE_SIZE);
+		if (!max_idx)
+			max_idx = DIV_ROUND_UP(i_size_read(mapping->host), PAGE_SIZE);
 		if (page->index >= max_idx)
 			goto unlock;
 
-		if (mmap_miss > 0)
+		if (mmap_miss > 0 && !PageWorkingset(page))
 			mmap_miss--;
 
 		vmf->address += (xas.xa_index - last_pgoff) << PAGE_SHIFT;
@@ -2945,7 +2961,8 @@ next:
 	record_io_info(file, start_pgoff, last_pgoff - start_pgoff + 1);
 #endif
 
-	WRITE_ONCE(file->f_ra.mmap_miss, mmap_miss);
+	if (mmap_miss != orig_mmap_miss)
+		WRITE_ONCE(file->f_ra.mmap_miss, mmap_miss);
 }
 EXPORT_SYMBOL(filemap_map_pages);
 
