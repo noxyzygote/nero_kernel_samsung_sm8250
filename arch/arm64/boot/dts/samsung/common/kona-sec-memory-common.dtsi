@@ -63,6 +63,10 @@
 };
 
 &soc {
+	restart@c264000 {
+		qcom,force-warm-reboot;
+	};
+
 	qcom,ion {
 		qcom,ion-heap@30 { /* CAMERA HEAP  */
 			reg = <30>;
