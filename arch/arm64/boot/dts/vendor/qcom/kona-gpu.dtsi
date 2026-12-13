@@ -59,6 +59,8 @@
 
 		qcom,idle-timeout = <80>; /* msecs */
 
+		qcom,pm-qos-active-latency = <100>;
+
 		qcom,no-nap;
 
 		qcom,highest-bank-bit = <16>;
@@ -196,6 +198,7 @@
 				reg = <2>;
 				qcom,mempool-page-size = <65536>;
 				qcom,mempool-reserved = <256>;
+				qcom,mempool-allocate;
 			};
 			/* 1M Page Pool configuration */
 			qcom,gpu-mempool@3 {

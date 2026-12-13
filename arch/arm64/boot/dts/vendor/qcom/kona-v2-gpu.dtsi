@@ -76,9 +76,9 @@
 			qcom,gpu-pwrlevel@0 {
 				reg = <0>;
 				qcom,gpu-freq = <840000000>;
-				qcom,bus-freq-ddr7 = <12>;
-				qcom,bus-min-ddr7 = <12>;
-				qcom,bus-max-ddr7 = <12>;
+				qcom,bus-freq-ddr7 = <11>;
+				qcom,bus-min-ddr7 = <11>;
+				qcom,bus-max-ddr7 = <11>;
 
 				qcom,bus-freq-ddr8 = <11>;
 				qcom,bus-min-ddr8 = <11>;
@@ -90,9 +90,9 @@
 			qcom,gpu-pwrlevel@1 {
 				reg = <1>;
 				qcom,gpu-freq = <670000000>;
-				qcom,bus-freq-ddr7 = <12>;
-				qcom,bus-min-ddr7 = <12>;
-				qcom,bus-max-ddr7 = <12>;
+				qcom,bus-freq-ddr7 = <11>;
+				qcom,bus-min-ddr7 = <11>;
+				qcom,bus-max-ddr7 = <11>;
 
 				qcom,bus-freq-ddr8 = <11>;
 				qcom,bus-min-ddr8 = <11>;
@@ -120,11 +120,11 @@
 				qcom,gpu-freq = <525000000>;
 				qcom,bus-freq-ddr7 = <9>;
 				qcom,bus-min-ddr7 = <6>;
-				qcom,bus-max-ddr7 = <9>;
+				qcom,bus-max-ddr7 = <11>;
 
 				qcom,bus-freq-ddr8 = <8>;
 				qcom,bus-min-ddr8 = <7>;
-				qcom,bus-max-ddr8 = <9>;
+				qcom,bus-max-ddr8 = <11>;
 
 				qcom,acd-level = <0xa02b5ffd>;
 			};
@@ -134,11 +134,11 @@
 				qcom,gpu-freq = <490000000>;
 				qcom,bus-freq-ddr7 = <9>;
 				qcom,bus-min-ddr7 = <6>;
-				qcom,bus-max-ddr7 = <9>;
+				qcom,bus-max-ddr7 = <10>;
 
 				qcom,bus-freq-ddr8 = <8>;
 				qcom,bus-min-ddr8 = <7>;
-				qcom,bus-max-ddr8 = <9>;
+				qcom,bus-max-ddr8 = <10>;
 
 				qcom,acd-level = <0xa02b5ffd>;
 			};
@@ -152,7 +152,7 @@
 
 				qcom,bus-freq-ddr8 = <8>;
 				qcom,bus-min-ddr8 = <6>;
-				qcom,bus-max-ddr8 = <9>;
+				qcom,bus-max-ddr8 = <10>;
 
 				qcom,acd-level = <0xa02b5ffd>;
 			};
@@ -160,11 +160,11 @@
 			qcom,gpu-pwrlevel@6 {
 				reg = <6>;
 				qcom,gpu-freq = <400000000>;
-				qcom,bus-freq-ddr7 = <3>;
+				qcom,bus-freq-ddr7 = <5>;
 				qcom,bus-min-ddr7 = <2>;
 				qcom,bus-max-ddr7 = <9>;
 
-				qcom,bus-freq-ddr8 = <3>;
+				qcom,bus-freq-ddr8 = <5>;
 				qcom,bus-min-ddr8 = <2>;
 				qcom,bus-max-ddr8 = <9>;
 
@@ -174,11 +174,11 @@
 			qcom,gpu-pwrlevel@7 {
 				reg = <7>;
 				qcom,gpu-freq = <305000000>;
-				qcom,bus-freq-ddr7 = <3>;
+				qcom,bus-freq-ddr7 = <4>;
 				qcom,bus-min-ddr7 = <2>;
 				qcom,bus-max-ddr7 = <9>;
 
-				qcom,bus-freq-ddr8 = <3>;
+				qcom,bus-freq-ddr8 = <4>;
 				qcom,bus-min-ddr8 = <2>;
 				qcom,bus-max-ddr8 = <9>;
 
@@ -248,11 +248,11 @@
 				qcom,gpu-freq = <490000000>;
 				qcom,bus-freq-ddr7 = <9>;
 				qcom,bus-min-ddr7 = <6>;
-				qcom,bus-max-ddr7 = <9>;
+				qcom,bus-max-ddr7 = <10>;
 
 				qcom,bus-freq-ddr8 = <8>;
 				qcom,bus-min-ddr8 = <7>;
-				qcom,bus-max-ddr8 = <9>;
+				qcom,bus-max-ddr8 = <10>;
 
 				qcom,acd-level = <0xa02b5ffd>;
 			};
@@ -266,7 +266,7 @@
 
 				qcom,bus-freq-ddr8 = <8>;
 				qcom,bus-min-ddr8 = <7>;
-				qcom,bus-max-ddr8 = <9>;
+				qcom,bus-max-ddr8 = <10>;
 
 				qcom,acd-level = <0xa02b5ffd>;
 			};
@@ -288,11 +288,11 @@
 			qcom,gpu-pwrlevel@6 {
 				reg = <6>;
 				qcom,gpu-freq = <305000000>;
-				qcom,bus-freq-ddr7 = <3>;
+				qcom,bus-freq-ddr7 = <4>;
 				qcom,bus-min-ddr7 = <2>;
 				qcom,bus-max-ddr7 = <9>;
 
-				qcom,bus-freq-ddr8 = <3>;
+				qcom,bus-freq-ddr8 = <4>;
 				qcom,bus-min-ddr8 = <2>;
 				qcom,bus-max-ddr8 = <9>;
 
@@ -333,11 +333,11 @@
 				qcom,gpu-freq = <490000000>;
 				qcom,bus-freq-ddr7 = <9>;
 				qcom,bus-min-ddr7 = <6>;
-				qcom,bus-max-ddr7 = <9>;
+				qcom,bus-max-ddr7 = <10>;
 
 				qcom,bus-freq-ddr8 = <8>;
 				qcom,bus-min-ddr8 = <7>;
-				qcom,bus-max-ddr8 = <9>;
+				qcom,bus-max-ddr8 = <10>;
 
 				qcom,acd-level = <0xa02b5ffd>;
 			};
@@ -351,7 +351,7 @@
 
 				qcom,bus-freq-ddr8 = <8>;
 				qcom,bus-min-ddr8 = <7>;
-				qcom,bus-max-ddr8 = <9>;
+				qcom,bus-max-ddr8 = <10>;
 
 				qcom,acd-level = <0xa02b5ffd>;
 			};
@@ -373,11 +373,11 @@
 			qcom,gpu-pwrlevel@4 {
 				reg = <4>;
 				qcom,gpu-freq = <305000000>;
-				qcom,bus-freq-ddr7 = <3>;
+				qcom,bus-freq-ddr7 = <4>;
 				qcom,bus-min-ddr7 = <2>;
 				qcom,bus-max-ddr7 = <9>;
 
-				qcom,bus-freq-ddr8 = <3>;
+				qcom,bus-freq-ddr8 = <4>;
 				qcom,bus-min-ddr8 = <2>;
 				qcom,bus-max-ddr8 = <9>;
 
@@ -447,11 +447,11 @@
 				qcom,gpu-freq = <490000000>;
 				qcom,bus-freq-ddr7 = <9>;
 				qcom,bus-min-ddr7 = <6>;
-				qcom,bus-max-ddr7 = <9>;
+				qcom,bus-max-ddr7 = <10>;
 
 				qcom,bus-freq-ddr8 = <8>;
 				qcom,bus-min-ddr8 = <7>;
-				qcom,bus-max-ddr8 = <9>;
+				qcom,bus-max-ddr8 = <10>;
 
 				qcom,acd-level = <0xa02b5ffd>;
 				};
@@ -465,7 +465,7 @@
 
 				qcom,bus-freq-ddr8 = <8>;
 				qcom,bus-min-ddr8 = <7>;
-				qcom,bus-max-ddr8 = <9>;
+				qcom,bus-max-ddr8 = <10>;
 
 				qcom,acd-level = <0xa02b5ffd>;
 			};
@@ -487,11 +487,11 @@
 			qcom,gpu-pwrlevel@6 {
 				reg = <6>;
 				qcom,gpu-freq = <305000000>;
-				qcom,bus-freq-ddr7 = <3>;
+				qcom,bus-freq-ddr7 = <4>;
 				qcom,bus-min-ddr7 = <2>;
 				qcom,bus-max-ddr7 = <9>;
 
-				qcom,bus-freq-ddr8 = <3>;
+				qcom,bus-freq-ddr8 = <4>;
 				qcom,bus-min-ddr8 = <2>;
 				qcom,bus-max-ddr8 = <9>;
 
@@ -561,11 +561,11 @@
 				qcom,gpu-freq = <490000000>;
 				qcom,bus-freq-ddr7 = <9>;
 				qcom,bus-min-ddr7 = <6>;
-				qcom,bus-max-ddr7 = <9>;
+				qcom,bus-max-ddr7 = <10>;
 
 				qcom,bus-freq-ddr8 = <8>;
 				qcom,bus-min-ddr8 = <7>;
-				qcom,bus-max-ddr8 = <9>;
+				qcom,bus-max-ddr8 = <10>;
 
 				qcom,acd-level = <0xa02b5ffd>;
 				};
@@ -579,7 +579,7 @@
 
 				qcom,bus-freq-ddr8 = <8>;
 				qcom,bus-min-ddr8 = <7>;
-				qcom,bus-max-ddr8 = <9>;
+				qcom,bus-max-ddr8 = <10>;
 
 				qcom,acd-level = <0xa02b5ffd>;
 			};
@@ -601,11 +601,11 @@
 			qcom,gpu-pwrlevel@6 {
 				reg = <6>;
 				qcom,gpu-freq = <305000000>;
-				qcom,bus-freq-ddr7 = <3>;
+				qcom,bus-freq-ddr7 = <4>;
 				qcom,bus-min-ddr7 = <2>;
 				qcom,bus-max-ddr7 = <9>;
 
-				qcom,bus-freq-ddr8 = <3>;
+				qcom,bus-freq-ddr8 = <4>;
 				qcom,bus-min-ddr8 = <2>;
 				qcom,bus-max-ddr8 = <9>;
 

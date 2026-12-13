@@ -24,14 +24,14 @@ static DEFINE_SPINLOCK(sample_lock);
 static DEFINE_SPINLOCK(sample_load_lock);
 static DEFINE_SPINLOCK(suspend_lock);
 /*
- * FLOOR is 5msec to capture up to 3 re-draws
- * per frame for 60fps content.
+ * FLOOR is 8msec (~1 frame at 120Hz) to stay responsive to high refresh rate
+ * frame cadence while halving EL3 TrustZone SCM call & mutex overhead.
  */
-#define FLOOR		        4000
+#define FLOOR		        8000
 /*
  * MIN_BUSY is 1 msec for the sample to be sent
  */
-#define MIN_BUSY		500
+#define MIN_BUSY		1000
 #define MAX_TZ_VERSION		0
 
 /*
@@ -666,10 +666,14 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		scm_data[0] = level;
 		scm_data[1] = priv->bin.total_time;
 		if (refresh_rate > 60) {
-			/* Increase GPU load bias for high refresh rates. */
+			/*
+			 * Apply a modest +18.75% busy-time bias for high
+			 * refresh rates so 120Hz UI stays fluid without
+			 * overshooting into power-hungry top OPPs.
+			 */
 			scm_data[2] = priv->bin.busy_time +
-				(priv->bin.busy_time >> 2) +
-				(priv->bin.busy_time >> 3);
+				(priv->bin.busy_time >> 3) +
+				(priv->bin.busy_time >> 4);
 		} else {
 			scm_data[2] = priv->bin.busy_time;
 		}
@@ -684,13 +688,14 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		}
 
 		/*
-		 * At high refresh rates, ramp up at least one level
-		 * when GPU utilization reaches 50 percent.
-		 * Preserve larger upward decisions from TrustZone.
+		 * At high refresh rates, ramp up one level through the
+		 * efficient lower/mid OPPs when utilization reaches 75%,
+		 * while letting TrustZone hysteresis govern the top OPPs.
 		 */
-		if (refresh_rate > 60 && level > 0 &&
+		if (refresh_rate > 60 && level > 2 &&
 		    priv->bin.total_time &&
-		    (u64)priv->bin.busy_time * 2 >= priv->bin.total_time &&
+		    (u64)priv->bin.busy_time * 4 >=
+		    (u64)priv->bin.total_time * 3 &&
 		    val == 0)
 			val = -1;
 	}
