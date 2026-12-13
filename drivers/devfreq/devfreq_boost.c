@@ -20,12 +20,15 @@ enum {
 	MAX_BOOST
 };
 
+#define DEVFREQ_INPUT_COALESCE_MS 25
+
 struct boost_dev {
 	struct devfreq *df;
 	struct delayed_work input_unboost;
 	struct delayed_work max_unboost;
 	wait_queue_head_t boost_waitq;
 	atomic_long_t max_boost_expires;
+	unsigned long last_input_jiffies;
 	unsigned long boost_freq;
 	unsigned long state;
 };
@@ -57,9 +60,18 @@ static struct df_boost_drv df_boost_drv_g __read_mostly = {
 
 static void __devfreq_boost_kick(struct boost_dev *b)
 {
+	unsigned long now = jiffies;
+
 	if (!READ_ONCE(b->df) || test_bit(SCREEN_OFF, &b->state))
 		return;
 
+	/* Coalesce high-rate touchscreen packets to avoid timer lock churn */
+	if (test_bit(INPUT_BOOST, &b->state) &&
+	    time_before(now, READ_ONCE(b->last_input_jiffies) +
+			msecs_to_jiffies(DEVFREQ_INPUT_COALESCE_MS)))
+		return;
+
+	WRITE_ONCE(b->last_input_jiffies, now);
 	set_bit(INPUT_BOOST, &b->state);
 	if (!mod_delayed_work(system_unbound_wq, &b->input_unboost,
 		msecs_to_jiffies(CONFIG_DEVFREQ_INPUT_BOOST_DURATION_MS))) {

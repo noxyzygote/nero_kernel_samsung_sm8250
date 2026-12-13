@@ -606,7 +606,7 @@ static struct device_node *parse_child_nodes(struct device *dev)
 	return NULL;
 }
 
-#define DEFAULT_UPDATE_MS 100
+#define DEFAULT_UPDATE_MS 10
 static int memlat_cpu_grp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
