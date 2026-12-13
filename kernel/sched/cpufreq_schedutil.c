@@ -15,6 +15,12 @@
 #include <trace/events/power.h>
 
 #define IOWAIT_BOOST_MIN	(SCHED_CAPACITY_SCALE / 8)
+/*
+ * Cap the IO wait boost at 75% of the CPU capacity. IO completion latency is
+ * dominated by the storage device, so the top (least efficient) OPPs only add
+ * heat without making IO-bound tasks noticeably faster.
+ */
+#define IOWAIT_BOOST_MAX	(SCHED_CAPACITY_SCALE * 3 / 4)
 
 DEFINE_PER_CPU_READ_MOSTLY(unsigned long, response_time_mult);
 
@@ -134,7 +140,12 @@ static inline u64 sugov_calc_freq_response_ms(struct sugov_policy *sg_policy)
 	 */
 	cap = sec_max_freq * cap / max_freq;
 
-	return approximate_runtime(cap + 1);
+	/*
+	 * Use the geometric PELT decay so the reference response time (and
+	 * thus response_time_mult) does not depend on whether EAS was already
+	 * enabled when the governor got initialized.
+	 */
+	return approximate_runtime_decay(cap + 1);
 }
 
 static inline void sugov_update_response_time_mult(struct sugov_policy *sg_policy)
@@ -354,7 +365,8 @@ static void sugov_build_dvfs_headroom_lut(struct sugov_policy *sg_policy)
 	sg_policy->dvfs_headroom_lut_delay = delay;
 
 	for (i = 0; i <= SCHED_CAPACITY_SCALE; i++)
-		sg_policy->dvfs_headroom_lut[i] = (u16)approximate_util_avg(i, delay);
+		sg_policy->dvfs_headroom_lut[i] =
+			(u16)approximate_util_avg_decay(i, delay);
 }
 
 /*
@@ -401,8 +413,8 @@ static inline unsigned long sugov_apply_dvfs_headroom(unsigned long util, int cp
 		approx = sg_policy->dvfs_headroom_lut[util];
 		h_max = sg_policy->dvfs_headroom_lut[0];
 	} else {
-		approx = approximate_util_avg(util, delay);
-		h_max = approximate_util_avg(0, delay);
+		approx = approximate_util_avg_decay(util, delay);
+		h_max = approximate_util_avg_decay(0, delay);
 	}
 
 	/*
@@ -416,7 +428,10 @@ static inline unsigned long sugov_apply_dvfs_headroom(unsigned long util, int cp
 	 *   decay  = h_max + util - approx (= util * alpha)
 	 *   H_ideal = growth - decay
 	 *
-	 * Derived from accumulate_sum() and approximate_util_avg() in pelt.c.
+	 * Derived from accumulate_sum() and approximate_util_avg_decay() in
+	 * pelt.c. The decay model is used on purpose (also in the LUT): with the
+	 * EAS running-without-decay ramp the headroom would be a flat ~h_max on
+	 * top of any util, pushing busy CPUs into the top OPPs.
 	 */
 	cap = capacity_orig_of(cpu);
 	growth = mult_frac(h_max, cap, SCHED_CAPACITY_SCALE);
@@ -520,7 +535,7 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 	/* Double the boost at each request */
 	if (sg_cpu->iowait_boost) {
 		sg_cpu->iowait_boost =
-			min_t(unsigned int, sg_cpu->iowait_boost << 1, SCHED_CAPACITY_SCALE);
+			min_t(unsigned int, sg_cpu->iowait_boost << 1, IOWAIT_BOOST_MAX);
 		return;
 	}
 
@@ -1006,14 +1021,29 @@ static int sugov_init(struct cpufreq_policy *policy)
 	policy->governor_data = sg_policy;
 	sg_policy->tunables = tunables;
 
-	tunables->rate_limit_us =
-		(policy->cpu == 4 || policy->cpu == 7) ? 4000 : 1000;
+	/*
+	 * The rate limit only delays frequency reductions (frequency-invariant
+	 * util). Let the prime core drop faster after bursts, it is the least
+	 * efficient one.
+	 */
+	if (policy->cpu == 4)
+		tunables->rate_limit_us = 4000;
+	else if (policy->cpu == 7)
+		tunables->rate_limit_us = 2000;
+	else
+		tunables->rate_limit_us = 1000;
+
+	/*
+	 * Reference response (decay model, HALFLIFE_8): little ~4ms, big ~20ms,
+	 * prime ~39ms. Resulting util multipliers: little 1.0x, big 0.8x,
+	 * prime 1.5x (was ~1.95x with 20ms).
+	 */
 	if (policy->cpu == 0)
 		tunables->response_time_ms = 4;
 	else if (policy->cpu == 4)
 		tunables->response_time_ms = 25;
 	else if (policy->cpu == 7)
-		tunables->response_time_ms = 20;
+		tunables->response_time_ms = 26;
 	else
 		tunables->response_time_ms = sugov_calc_freq_response_ms(sg_policy);
 

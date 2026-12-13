@@ -107,13 +107,13 @@ static u32 __accumulate_pelt_segments(u64 periods, u32 d1, u32 d3)
  *                     n=1
  */
 static __always_inline u32
-accumulate_sum(u64 delta, struct sched_avg *sa,
-	       unsigned long load, unsigned long runnable, int running)
+__accumulate_sum(u64 delta, struct sched_avg *sa,
+		 unsigned long load, unsigned long runnable, int running,
+		 bool eas_enable)
 {
 	u32 contrib = (u32)delta; /* p == 0 -> delta < 1024 */
 	u64 periods;
 	u64 divider;
-	bool eas_enable = sched_energy_enabled();
 
 	delta += sa->period_contrib;
 	periods = delta / 1024; /* A period is 1024us (~1ms) */
@@ -170,6 +170,14 @@ accumulate_sum(u64 delta, struct sched_avg *sa,
 	}
 
 	return periods;
+}
+
+static __always_inline u32
+accumulate_sum(u64 delta, struct sched_avg *sa,
+	       unsigned long load, unsigned long runnable, int running)
+{
+	return __accumulate_sum(delta, sa, load, runnable, running,
+				sched_energy_enabled());
 }
 
 /*
@@ -495,11 +503,8 @@ int update_irq_load_avg(struct rq *rq, u64 running)
 }
 #endif /* CONFIG_HAVE_SCHED_AVG_IRQ */
 
-/*
- * Approximate the new util_avg value assuming an entity has continued to run
- * for @delta us.
- */
-unsigned long approximate_util_avg(unsigned long util, u64 delta)
+static unsigned long
+__approximate_util_avg(unsigned long util, u64 delta, bool fast_ramp)
 {
 	struct sched_avg sa = {
 		.util_sum = util * PELT_MIN_DIVIDER,
@@ -509,26 +514,73 @@ unsigned long approximate_util_avg(unsigned long util, u64 delta)
 	if (unlikely(!delta))
 		return util;
 
-	accumulate_sum(delta, &sa, 1, 0, 1);
+	__accumulate_sum(delta, &sa, 1, 0, 1, fast_ramp);
 	___update_load_avg(&sa, 0);
 
 	return sa.util_avg;
 }
 
-/*
- * Approximate the required amount of runtime in ms required to reach @util.
- */
-u64 approximate_runtime(unsigned long util)
+static u64 __approximate_runtime(unsigned long util, bool fast_ramp)
 {
 	struct sched_avg sa = {};
 	u64 delta = 1024; // period = 1024 = ~1ms
 	u64 runtime = 0;
+	u64 prev_sum;
+
+	util = min_t(unsigned long, util, SCHED_CAPACITY_SCALE);
 
 	while (sa.util_avg < util) {
-		accumulate_sum(delta, &sa, 1, 0, 1);
+		prev_sum = sa.util_sum;
+		__accumulate_sum(delta, &sa, 1, 0, 1, fast_ramp);
 		___update_load_avg(&sa, 0);
 		runtime++;
+
+		/* Fixed-point rounding can stall growth below @util. */
+		if (sa.util_sum == prev_sum)
+			break;
 	}
 
 	return runtime;
+}
+
+/*
+ * Approximate the new util_avg value assuming an entity has continued to run
+ * for @delta us, following the live PELT accounting (including the EAS
+ * running-without-decay ramp when EAS is enabled).
+ */
+unsigned long approximate_util_avg(unsigned long util, u64 delta)
+{
+	return __approximate_util_avg(util, delta, sched_energy_enabled());
+}
+
+/*
+ * Approximate the required amount of runtime in ms required to reach @util,
+ * following the live PELT accounting.
+ */
+u64 approximate_runtime(unsigned long util)
+{
+	return __approximate_runtime(util, sched_energy_enabled());
+}
+
+/*
+ * Same as approximate_util_avg(), but always uses the geometric PELT decay,
+ * independently of the EAS state.
+ *
+ * schedutil uses this for its DVFS headroom so the headroom shrinks as util
+ * approaches capacity, (C - util) * alpha, instead of becoming a flat
+ * ~delay-sized boost on top of any utilization when the EAS fast ramp is
+ * active. It also makes the result independent of whether EAS was already
+ * enabled when the governor was initialized (boot vs. governor re-init).
+ */
+unsigned long approximate_util_avg_decay(unsigned long util, u64 delta)
+{
+	return __approximate_util_avg(util, delta, false);
+}
+
+/*
+ * Same as approximate_runtime(), but always uses the geometric PELT decay.
+ */
+u64 approximate_runtime_decay(unsigned long util)
+{
+	return __approximate_runtime(util, false);
 }
