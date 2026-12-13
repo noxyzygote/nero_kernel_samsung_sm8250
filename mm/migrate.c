@@ -676,6 +676,7 @@ void migrate_page_states(struct page *newpage, struct page *page)
 		SetPageUnevictable(newpage);
 	if (PageWorkingset(page))
 		SetPageWorkingset(newpage);
+	page_migrate_refs(newpage, page);
 	if (PageChecked(page))
 		SetPageChecked(newpage);
 	if (PageMappedToDisk(page))

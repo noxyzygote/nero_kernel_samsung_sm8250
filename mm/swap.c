@@ -358,37 +358,54 @@ static void __lru_cache_activate_page(struct page *page)
 }
 
 #ifdef CONFIG_LRU_GEN
-static void page_inc_refs(struct page *page)
+static void lru_gen_inc_refs(struct page *page)
 {
 	unsigned long new_flags, old_flags = READ_ONCE(page->flags);
 
 	if (PageUnevictable(page))
 		return;
 
+	/* see the comment on LRU_REFS_FLAGS */
 	if (!PageReferenced(page)) {
-		SetPageReferenced(page);
+		set_mask_bits(&page->flags, LRU_REFS_MASK, BIT(PG_referenced));
 		return;
 	}
 
-	if (!PageWorkingset(page)) {
-		SetPageWorkingset(page);
-		return;
-	}
-
-	/* see the comment on MAX_NR_TIERS */
 	do {
 		old_flags = READ_ONCE(page->flags);
-		new_flags = old_flags & LRU_REFS_MASK;
-		if (new_flags == LRU_REFS_MASK)
-			break;
+		if ((old_flags & LRU_REFS_MASK) == LRU_REFS_MASK) {
+			if (!PageWorkingset(page))
+				SetPageWorkingset(page);
+			return;
+		}
 
-		new_flags += BIT(LRU_REFS_PGOFF);
-		new_flags |= old_flags & ~LRU_REFS_MASK;
+		new_flags = old_flags + BIT(LRU_REFS_PGOFF);
 	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
 }
-#else
-static void page_inc_refs(struct page *page)
+
+static bool lru_gen_clear_refs(struct page *page)
 {
+	struct lru_gen_struct *lrugen;
+	int gen = page_lru_gen(page);
+	int type = page_is_file_cache(page);
+
+	if (gen < 0)
+		return true;
+
+	set_mask_bits(&page->flags, LRU_REFS_FLAGS | BIT(PG_workingset), 0);
+
+	lrugen = &mem_cgroup_page_lruvec(page, page_pgdat(page))->lrugen;
+	/* whether can do without shuffling under the LRU lock */
+	return gen == lru_gen_from_seq(READ_ONCE(lrugen->min_seq[type]));
+}
+#else
+static void lru_gen_inc_refs(struct page *page)
+{
+}
+
+static bool lru_gen_clear_refs(struct page *page)
+{
+	return false;
 }
 #endif /* CONFIG_LRU_GEN */
 
@@ -407,7 +424,7 @@ void mark_page_accessed(struct page *page)
 	page = compound_head(page);
 
 	if (lru_gen_enabled()) {
-		page_inc_refs(page);
+		lru_gen_inc_refs(page);
 		return;
 	}
 
@@ -553,7 +570,7 @@ static void lru_deactivate_file_fn(struct page *page, struct lruvec *lruvec,
 	if (page_mapped(page))
 		return;
 
-	active = PageActive(page);
+	active = PageActive(page) || lru_gen_enabled();
 	file = page_is_file_cache(page);
 
 	del_page_from_lru_list(page, lruvec);
@@ -605,7 +622,11 @@ static void lru_lazyfree_fn(struct page *page, struct lruvec *lruvec,
 	    !PageSwapCache(page) && !PageUnevictable(page)) {
 		del_page_from_lru_list(page, lruvec);
 		ClearPageActive(page);
-		ClearPageReferenced(page);
+		if (lru_gen_enabled())
+			set_mask_bits(&page->flags,
+				      LRU_REFS_FLAGS | BIT(PG_workingset), 0);
+		else
+			ClearPageReferenced(page);
 		/*
 		 * lazyfree pages are clean anonymous pages. They have
 		 * SwapBacked flag cleared to distinguish normal anonymous
@@ -674,6 +695,9 @@ void deactivate_file_page(struct page *page)
 	if (PageUnevictable(page))
 		return;
 
+	if (lru_gen_enabled() && lru_gen_clear_refs(page))
+		return;
+
 	if (likely(get_page_unless_zero(page))) {
 		struct pagevec *pvec = &get_cpu_var(lru_deactivate_file_pvecs);
 
@@ -693,7 +717,17 @@ void deactivate_file_page(struct page *page)
  */
 void deactivate_page(struct page *page)
 {
-	if (PageLRU(page) && PageActive(page) && !PageUnevictable(page)) {
+	if (PageUnevictable(page))
+		return;
+
+	if (lru_gen_enabled()) {
+		if (lru_gen_clear_refs(page))
+			return;
+	} else if (!PageActive(page)) {
+		return;
+	}
+
+	if (PageLRU(page)) {
 		struct pagevec *pvec = &get_cpu_var(lru_deactivate_pvecs);
 
 		get_page(page);
@@ -783,6 +817,9 @@ void lru_add_drain_all(void)
 	 * at (D).
 	 */
 	this_gen = smp_load_acquire(&lru_drain_gen);
+
+	/* Drain local CPU immediately to avoid self-queueing on mm_percpu_wq */
+	lru_add_drain();
 
 	mutex_lock(&lock);
 
@@ -931,8 +968,10 @@ void release_pages(struct page **pages, int nr)
 	if (locked_pgdat)
 		spin_unlock_irqrestore(&locked_pgdat->lru_lock, flags);
 
-	mem_cgroup_uncharge_list(&pages_to_free);
-	free_unref_page_list(&pages_to_free);
+	if (!list_empty(&pages_to_free)) {
+		mem_cgroup_uncharge_list(&pages_to_free);
+		free_unref_page_list(&pages_to_free);
+	}
 }
 EXPORT_SYMBOL(release_pages);
 
