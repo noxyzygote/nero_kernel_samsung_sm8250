@@ -129,6 +129,18 @@ static int kgsl_pool_size_total(void)
 	return total;
 }
 
+/* Returns the number of shrinkable pages across allocatable kgsl pools */
+static int kgsl_pool_size_shrinkable(void)
+{
+	int i;
+	int total = 0;
+
+	for (i = 0; i < kgsl_num_pools; i++)
+		if (kgsl_pools[i].allocation_allowed)
+			total += kgsl_pool_size(&kgsl_pools[i]);
+	return total;
+}
+
 static struct page *_kgsl_alloc_pages(int order)
 {
 	gfp_t gfp_mask = kgsl_gfp_mask(order);
@@ -187,14 +199,23 @@ static unsigned long
 kgsl_pool_reduce(unsigned int target_pages, bool exit)
 {
 	int total_pages = 0;
-	int i;
+	int i, start, step;
 	int nr_removed;
 	struct kgsl_page_pool *pool;
 	unsigned long pcount = 0;
 
-	total_pages = kgsl_pool_size_total();
+	total_pages = exit ? kgsl_pool_size_total() :
+			     kgsl_pool_size_shrinkable();
 
-	for (i = (kgsl_num_pools - 1); i >= 0; i--) {
+	/*
+	 * Under memory pressure (!exit), shrink lowest-order pools first so
+	 * precious 64KB (order-4) Adreno SMMU large pages stay pooled as long
+	 * as possible.
+	 */
+	start = exit ? (kgsl_num_pools - 1) : 0;
+	step = exit ? -1 : 1;
+
+	for (i = start; i >= 0 && i < kgsl_num_pools; i += step) {
 		pool = &kgsl_pools[i];
 
 		/*
@@ -459,10 +480,10 @@ kgsl_pool_shrink_scan_objects(struct shrinker *shrinker,
 {
 	/* nr represents number of pages to be removed*/
 	int nr = sc->nr_to_scan;
-	int total_pages = kgsl_pool_size_total();
+	int total_pages = kgsl_pool_size_shrinkable();
 	unsigned long ret;
 
-	/* Target pages represents new  pool size */
+	/* Target pages represents new pool size */
 	int target_pages = (nr > total_pages) ? 0 : (total_pages - nr);
 
 	/* Reduce pool size to target_pages */
@@ -479,8 +500,8 @@ kgsl_pool_shrink_count_objects(struct shrinker *shrinker,
 	/* Trigger mem_workqueue flush to free memory */
 	kgsl_schedule_work(&kgsl_driver.mem_work);
 
-	/* Return total pool size as everything in pool can be freed */
-	return kgsl_pool_size_total();
+	/* Only count pools that can actually be shrunk */
+	return kgsl_pool_size_shrinkable();
 }
 
 /* Shrinker callback data*/
@@ -522,15 +543,22 @@ static void kgsl_of_parse_mempools(struct device_node *node)
 	for_each_child_of_node(node, child) {
 		unsigned int index;
 
-		if (of_property_read_u32(child, "reg", &index))
+		reserved_pages = 0;
+		max_pages = UINT_MAX;
+
+		if (of_property_read_u32(child, "reg", &index)) {
+			of_node_put(child);
 			return;
+		}
 
 		if (index >= KGSL_MAX_POOLS)
 			continue;
 
 		if (of_property_read_u32(child, "qcom,mempool-page-size",
-					&page_size))
+					&page_size)) {
+			of_node_put(child);
 			return;
+		}
 
 		of_property_read_u32(child, "qcom,mempool-reserved",
 				&reserved_pages);

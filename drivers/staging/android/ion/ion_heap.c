@@ -11,6 +11,8 @@
 #include <linux/mm.h>
 #include <linux/rtmutex.h>
 #include <linux/sched.h>
+#include <linux/topology.h>
+#include <linux/sched/topology.h>
 #include <uapi/linux/sched/types.h>
 #include <linux/scatterlist.h>
 #include <linux/vmalloc.h>
@@ -257,6 +259,21 @@ int ion_heap_init_deferred_free(struct ion_heap *heap)
 	}
 #ifndef CONFIG_ION_DEFER_FREE_NO_SCHED_IDLE
 	sched_setscheduler(heap->task, SCHED_IDLE, &param);
+#endif
+#ifdef CONFIG_SMP
+	if (nr_cpu_ids > 4) {
+		struct cpumask mask;
+		unsigned int prime = nr_cpu_ids - 1;
+
+		cpumask_copy(&mask, cpu_possible_mask);
+		if (cpumask_weight(&mask) > 1 &&
+		    (cpumask_weight(topology_core_cpumask(prime)) == 1 ||
+		     (arch_scale_cpu_capacity(prime) == SCHED_CAPACITY_SCALE &&
+		      arch_scale_cpu_capacity(prime - 1) != SCHED_CAPACITY_SCALE))) {
+			cpumask_clear_cpu(prime, &mask);
+			set_cpus_allowed_ptr(heap->task, &mask);
+		}
+	}
 #endif
 	return 0;
 }

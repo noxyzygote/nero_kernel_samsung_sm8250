@@ -34,6 +34,7 @@
 #include <linux/backing-dev.h>
 #include <linux/rmap.h>
 #include <linux/topology.h>
+#include <linux/sched/topology.h>
 #include <linux/cpu.h>
 #include <linux/cpuset.h>
 #include <linux/compaction.h>
@@ -7392,6 +7393,24 @@ static struct cpumask kswapd_cpumask;
  * If there are applications that are active memory-allocators
  * (most normal use), this basically shouldn't matter.
  */
+#ifndef CONFIG_KSWAPD_PERFTUNE
+static void kswapd_nonprime_cpumask(int nid, struct cpumask *dst)
+{
+	cpumask_copy(dst, cpumask_of_node(nid));
+#ifdef CONFIG_SMP
+	if (nr_cpu_ids > 4 && cpumask_weight(dst) > 1) {
+		unsigned int prime = nr_cpu_ids - 1;
+
+		if (cpumask_test_cpu(prime, dst) &&
+		    (cpumask_weight(topology_core_cpumask(prime)) == 1 ||
+		     (arch_scale_cpu_capacity(prime) == SCHED_CAPACITY_SCALE &&
+		      arch_scale_cpu_capacity(prime - 1) != SCHED_CAPACITY_SCALE)))
+			cpumask_clear_cpu(prime, dst);
+	}
+#endif
+}
+#endif
+
 static int kswapd(void *p)
 {
 	unsigned int alloc_order, reclaim_order;
@@ -7405,7 +7424,10 @@ static int kswapd(void *p)
 #ifdef CONFIG_KSWAPD_PERFTUNE
 	const struct cpumask *cpumask = &kswapd_cpumask;
 #else
-	const struct cpumask *cpumask = cpumask_of_node(pgdat->node_id);
+	struct cpumask nonprime_mask;
+	const struct cpumask *cpumask = &nonprime_mask;
+
+	kswapd_nonprime_cpumask(pgdat->node_id, &nonprime_mask);
 #endif
 
 	if (!cpumask_empty(cpumask))
@@ -7586,7 +7608,10 @@ static int kswapd_cpu_online(unsigned int cpu)
 #ifdef CONFIG_KSWAPD_PERFTUNE
 		mask = &kswapd_cpumask;
 #else
-		mask = cpumask_of_node(pgdat->node_id);
+		struct cpumask nonprime_mask;
+
+		kswapd_nonprime_cpumask(pgdat->node_id, &nonprime_mask);
+		mask = &nonprime_mask;
 #endif
 		if (cpumask_any_and(cpu_online_mask, mask) < nr_cpu_ids)
 			/* One of our CPUs online: restore mask */

@@ -24,11 +24,13 @@
 #include <linux/page_owner.h>
 #include <linux/psi.h>
 #include <linux/oom.h>
+#include <linux/topology.h>
+#include <linux/sched/topology.h>
 #include "internal.h"
 
 #ifdef CONFIG_COMPACTION
-/* Fragmentation score check interval for proactive compaction (1 Hz for mobile) */
-#define HPAGE_FRAG_CHECK_INTERVAL_MSEC	(1000)
+/* Fragmentation score check interval for proactive compaction (0.2 Hz for mobile) */
+#define HPAGE_FRAG_CHECK_INTERVAL_MSEC	(5000)
 
 static inline void count_compact_event(enum vm_event_item item)
 {
@@ -2827,6 +2829,22 @@ void wakeup_kcompactd(pg_data_t *pgdat, int order, int classzone_idx)
 	wake_up_interruptible(&pgdat->kcompactd_wait);
 }
 
+static void kcompactd_nonprime_cpumask(int nid, struct cpumask *dst)
+{
+	cpumask_copy(dst, cpumask_of_node(nid));
+#ifdef CONFIG_SMP
+	if (nr_cpu_ids > 4 && cpumask_weight(dst) > 1) {
+		unsigned int prime = nr_cpu_ids - 1;
+
+		if (cpumask_test_cpu(prime, dst) &&
+		    (cpumask_weight(topology_core_cpumask(prime)) == 1 ||
+		     (arch_scale_cpu_capacity(prime) == SCHED_CAPACITY_SCALE &&
+		      arch_scale_cpu_capacity(prime - 1) != SCHED_CAPACITY_SCALE)))
+			cpumask_clear_cpu(prime, dst);
+	}
+#endif
+}
+
 /*
  * The background compaction daemon, started as a kernel thread
  * from the init process.
@@ -2837,12 +2855,13 @@ static int kcompactd(void *p)
 	struct task_struct *tsk = current;
 	long default_timeout = msecs_to_jiffies(HPAGE_FRAG_CHECK_INTERVAL_MSEC);
 	long timeout = default_timeout;
+	struct cpumask nonprime_mask;
 
-	const struct cpumask *cpumask = cpumask_of_node(pgdat->node_id);
+	kcompactd_nonprime_cpumask(pgdat->node_id, &nonprime_mask);
+	if (!cpumask_empty(&nonprime_mask))
+		set_cpus_allowed_ptr(tsk, &nonprime_mask);
 
-	if (!cpumask_empty(cpumask))
-		set_cpus_allowed_ptr(tsk, cpumask);
-
+	set_user_nice(tsk, 5);
 	set_freezable();
 
 	pgdat->kcompactd_max_order = 0;
@@ -2943,13 +2962,13 @@ static int kcompactd_cpu_online(unsigned int cpu)
 
 	for_each_node_state(nid, N_MEMORY) {
 		pg_data_t *pgdat = NODE_DATA(nid);
-		const struct cpumask *mask;
+		struct cpumask mask;
 
-		mask = cpumask_of_node(pgdat->node_id);
+		kcompactd_nonprime_cpumask(pgdat->node_id, &mask);
 
-		if (cpumask_any_and(cpu_online_mask, mask) < nr_cpu_ids)
+		if (cpumask_any_and(cpu_online_mask, &mask) < nr_cpu_ids)
 			/* One of our CPUs online: restore mask */
-			set_cpus_allowed_ptr(pgdat->kcompactd, mask);
+			set_cpus_allowed_ptr(pgdat->kcompactd, &mask);
 	}
 	return 0;
 }

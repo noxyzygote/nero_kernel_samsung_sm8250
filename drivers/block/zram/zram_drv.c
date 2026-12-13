@@ -580,6 +580,8 @@ static void reset_bdev(struct zram *zram)
 	zram->backing_dev = NULL;
 	zram->bdev = NULL;
 	zram->disk->fops = &zram_devops;
+	zram->disk->queue->backing_dev_info->capabilities |=
+			BDI_CAP_SYNCHRONOUS_IO;
 	kvfree(zram->bitmap);
 	zram->bitmap = NULL;
 }
@@ -696,6 +698,13 @@ static ssize_t backing_dev_store(struct device *dev,
 	zram->backing_dev = backing_dev;
 	zram->bitmap = bitmap;
 	zram->nr_pages = nr_pages;
+	/*
+	 * With writeback enabled, ZRAM_WB reads complete asynchronously via
+	 * the backing block device, so clear BDI_CAP_SYNCHRONOUS_IO to avoid
+	 * synchronous swap-in UAF on backing-dev reads.
+	 */
+	zram->disk->queue->backing_dev_info->capabilities &=
+			~BDI_CAP_SYNCHRONOUS_IO;
 	up_write(&zram->init_lock);
 
 	pr_info("setup backing device %s\n", file_name);
@@ -2296,14 +2305,14 @@ static int zram_bvec_rw(struct zram *zram, struct bio_vec *bvec, u32 index,
 		ret = zram_bvec_read(zram, bvec, index, offset, bio);
 		if (unlikely(ret < 0)) {
 			atomic64_inc(&zram->stats.failed_reads);
-			return ret;
+			goto out_acct;
 		}
 		flush_dcache_page(bvec->bv_page);
 	} else {
 		ret = zram_bvec_write(zram, bvec, index, offset, bio);
 		if (unlikely(ret < 0)) {
 			atomic64_inc(&zram->stats.failed_writes);
-			return ret;
+			goto out_acct;
 		}
 	}
 
@@ -2313,6 +2322,10 @@ static int zram_bvec_rw(struct zram *zram, struct bio_vec *bvec, u32 index,
 	zram_accessed(zram, index);
 	zram_slot_unlock(zram, index);
 	return 0;
+
+out_acct:
+	generic_end_io_acct(q, op, &zram->disk->part0, start_time);
+	return ret;
 }
 
 static void __zram_make_request(struct zram *zram, struct bio *bio)
@@ -2559,8 +2572,62 @@ static int zram_open(struct block_device *bdev, fmode_t mode)
 	return ret;
 }
 
+static int zram_rw_page(struct block_device *bdev, sector_t sector,
+			struct page *page, unsigned int op)
+{
+	struct zram *zram = bdev->bd_disk->private_data;
+	struct request_queue *q = zram->disk->queue;
+	unsigned long start_time = jiffies;
+	u32 index;
+	int ret;
+
+	if (PageTransHuge(page) || (sector & (SECTORS_PER_PAGE - 1)))
+		return -EOPNOTSUPP;
+
+	index = sector >> SECTORS_PER_PAGE_SHIFT;
+	if (((u64)index << PAGE_SHIFT) + PAGE_SIZE > zram->disksize)
+		return -EINVAL;
+
+	if (!op_is_write(op)) {
+		zram_slot_lock(zram, index);
+		if (zram_test_flag(zram, index, ZRAM_WB)) {
+			zram_slot_unlock(zram, index);
+			return -EOPNOTSUPP;
+		}
+		generic_start_io_acct(q, op, SECTORS_PER_PAGE,
+				      &zram->disk->part0);
+		ret = zram_read_from_zspool(zram, page, index);
+		if (likely(!ret))
+			zram_accessed(zram, index);
+		zram_slot_unlock(zram, index);
+		generic_end_io_acct(q, op, &zram->disk->part0, start_time);
+		if (unlikely(ret < 0)) {
+			atomic64_inc(&zram->stats.failed_reads);
+			return ret;
+		}
+		flush_dcache_page(page);
+		page_endio(page, false, 0);
+		return 0;
+	}
+
+	generic_start_io_acct(q, op, SECTORS_PER_PAGE, &zram->disk->part0);
+	ret = zram_write_page(zram, page, index);
+	generic_end_io_acct(q, op, &zram->disk->part0, start_time);
+	if (unlikely(ret < 0)) {
+		atomic64_inc(&zram->stats.failed_writes);
+		return ret;
+	}
+
+	zram_slot_lock(zram, index);
+	zram_accessed(zram, index);
+	zram_slot_unlock(zram, index);
+	page_endio(page, true, 0);
+	return 0;
+}
+
 static const struct block_device_operations zram_devops = {
 	.open = zram_open,
+	.rw_page = zram_rw_page,
 	.swap_slot_free_notify = zram_slot_free_notify,
 	.owner = THIS_MODULE
 };
@@ -2700,7 +2767,8 @@ static int zram_add(void)
 	if (ZRAM_LOGICAL_BLOCK_SIZE == PAGE_SIZE)
 		blk_queue_max_write_zeroes_sectors(zram->disk->queue, UINT_MAX);
 
-	zram->disk->queue->backing_dev_info->capabilities |= BDI_CAP_STABLE_WRITES;
+	zram->disk->queue->backing_dev_info->capabilities |=
+			BDI_CAP_STABLE_WRITES | BDI_CAP_SYNCHRONOUS_IO;
 	device_add_disk(NULL, zram->disk, zram_disk_groups);
 
 	zram_debugfs_register(zram);

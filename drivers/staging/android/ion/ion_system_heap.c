@@ -18,6 +18,8 @@
 #include <linux/vmalloc.h>
 #include <linux/sched/types.h>
 #include <linux/sched.h>
+#include <linux/topology.h>
+#include <linux/sched/topology.h>
 #include <soc/qcom/secure_buffer.h>
 #include "ion_system_heap.h"
 #include "ion.h"
@@ -775,6 +777,22 @@ static struct task_struct *ion_create_kworker(struct ion_page_pool **pools,
 			__func__, buf, ret);
 		return ERR_PTR(ret);
 	}
+
+#ifdef CONFIG_SMP
+	if (nr_cpu_ids > 4) {
+		struct cpumask mask;
+		unsigned int prime = nr_cpu_ids - 1;
+
+		cpumask_copy(&mask, cpu_possible_mask);
+		if (cpumask_weight(&mask) > 1 &&
+		    (cpumask_weight(topology_core_cpumask(prime)) == 1 ||
+		     (arch_scale_cpu_capacity(prime) == SCHED_CAPACITY_SCALE &&
+		      arch_scale_cpu_capacity(prime - 1) != SCHED_CAPACITY_SCALE))) {
+			cpumask_clear_cpu(prime, &mask);
+			set_cpus_allowed_ptr(thread, &mask);
+		}
+	}
+#endif
 
 	return thread;
 }
