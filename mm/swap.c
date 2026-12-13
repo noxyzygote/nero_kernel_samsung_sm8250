@@ -388,15 +388,20 @@ static bool lru_gen_clear_refs(struct page *page)
 	struct lru_gen_struct *lrugen;
 	int gen = page_lru_gen(page);
 	int type = page_is_file_cache(page);
+	bool coldest;
 
 	if (gen < 0)
 		return true;
 
 	set_mask_bits(&page->flags, LRU_REFS_FLAGS | BIT(PG_workingset), 0);
 
+	rcu_read_lock();
 	lrugen = &mem_cgroup_page_lruvec(page, page_pgdat(page))->lrugen;
 	/* whether can do without shuffling under the LRU lock */
-	return gen == lru_gen_from_seq(READ_ONCE(lrugen->min_seq[type]));
+	coldest = gen == lru_gen_from_seq(READ_ONCE(lrugen->min_seq[type]));
+	rcu_read_unlock();
+
+	return coldest;
 }
 #else
 static void lru_gen_inc_refs(struct page *page)

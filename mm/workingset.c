@@ -273,8 +273,8 @@ static bool lru_gen_test_recent(void *shadow, struct lruvec **lruvec,
 	max_seq &= EVICTION_MASK >> LRU_REFS_WIDTH;
 	evicted_seq = *token >> LRU_REFS_WIDTH;
 
-	return (max_seq >= evicted_seq ? max_seq - evicted_seq :
-		evicted_seq - max_seq) < MAX_NR_GENS;
+	return ((max_seq - evicted_seq) & (EVICTION_MASK >> LRU_REFS_WIDTH)) <
+	       MAX_NR_GENS;
 }
 
 void lru_gen_refault(struct page *page, void *shadow)

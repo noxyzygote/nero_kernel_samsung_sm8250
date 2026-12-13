@@ -1395,7 +1395,7 @@ fast_isolate_freepages(struct compact_control *cc)
 		}
 
 		/* Reorder to so a future search skips recent pages */
-		if (order_scanned)
+		if (order_scanned && &freepage->lru != freelist)
 			move_freelist_head(freelist, freepage);
 
 		/* Isolate the page if available */

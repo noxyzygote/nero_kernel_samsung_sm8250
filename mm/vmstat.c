@@ -1892,6 +1892,13 @@ static bool need_update(int cpu)
 #endif
 
 		/*
+		 * Decay elevated dynamic PCP high watermarks even if vmstat
+		 * diffs were already folded while entering NOHZ idle.
+		 */
+		if (READ_ONCE(p->pcp.high) > READ_ONCE(p->high_min))
+			return true;
+
+		/*
 		 * The fast way of checking if there are any vmstat diffs.
 		 */
 		if (memchr_inv(p->vm_stat_diff, 0, NR_VM_ZONE_STAT_ITEMS *

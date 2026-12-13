@@ -1244,10 +1244,6 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 		if (PageTransHuge(page))
 			goto keep_locked;
 #endif
-		/* page_update_gen() tried to promote this page? */
-		if (lru_gen_enabled() && !force_reclaim &&
-		    page_mapped(page) && PageReferenced(page))
-			goto keep_locked;
 
 		/* Double the slab pressure for mapped and swapcache pages */
 		if ((page_mapped(page) || PageSwapCache(page)) &&
@@ -4910,7 +4906,8 @@ retry:
 		}
 
 		/* don't add rejected pages to the oldest generation */
-		if (lru_gen_page_seq(lruvec, page, false) == min_seq[type])
+		if (lru_gen_page_seq(lruvec, page, false) ==
+		    min_seq[page_is_file_cache(page)])
 			set_mask_bits(&page->flags, LRU_REFS_FLAGS,
 				      BIT(PG_active));
 	}
@@ -5733,13 +5730,12 @@ static int run_cmd(char cmd, int memcg_id, int nid, unsigned long seq,
 		goto done;
 
 	lruvec = get_lruvec(memcg, nid);
+	sc->target_mem_cgroup = memcg;
 
 	if (swappiness < 0)
 		swappiness = get_swappiness(lruvec, sc);
 	else if (swappiness > SWAPPINESS_ANON_ONLY)
 		goto done;
-
-	sc->target_mem_cgroup = memcg;
 
 	switch (cmd) {
 	case '+':
@@ -5750,6 +5746,7 @@ static int run_cmd(char cmd, int memcg_id, int nid, unsigned long seq,
 		break;
 	}
 done:
+	sc->target_mem_cgroup = NULL;
 	mem_cgroup_put(memcg);
 
 	return err;

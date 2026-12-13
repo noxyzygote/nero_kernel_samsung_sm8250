@@ -1295,7 +1295,7 @@ static void free_pcppages_bulk(struct zone *zone, struct list_head *head,
 
 	if (test_bit(ZONE_BELOW_HIGH, &zone->flags) &&
 	    zone_watermark_ok(zone, 0, high_wmark_pages(zone),
-			      ZONE_MOVABLE, 0)) {
+			      zone_idx(zone), 0)) {
 		struct pglist_data *pgdat = zone->zone_pgdat;
 
 		clear_bit(ZONE_BELOW_HIGH, &zone->flags);
