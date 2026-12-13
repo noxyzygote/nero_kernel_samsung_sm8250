@@ -261,19 +261,23 @@ static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bo
 
 static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bool reclaiming)
 {
-	unsigned long flags;
-	int gen = page_lru_gen(page);
+	unsigned long old_flags, new_flags;
+	int gen;
 
-	if (gen < 0)
-		return false;
+	do {
+		old_flags = READ_ONCE(page->flags);
+		gen = ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
+		if (gen < 0)
+			return false;
 
-	VM_WARN_ON_ONCE_PAGE(PageActive(page), page);
-	VM_WARN_ON_ONCE_PAGE(PageUnevictable(page), page);
+		VM_WARN_ON_ONCE_PAGE(old_flags & BIT(PG_active), page);
+		VM_WARN_ON_ONCE_PAGE(old_flags & BIT(PG_unevictable), page);
 
-	/* for page_migrate_flags() */
-	flags = !reclaiming && lru_gen_is_active(lruvec, gen) ? BIT(PG_active) : 0;
-	flags = set_mask_bits(&page->flags, LRU_GEN_MASK, flags);
-	gen = ((flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
+		/* for page_migrate_flags() */
+		new_flags = old_flags & ~LRU_GEN_MASK;
+		if (!reclaiming && lru_gen_is_active(lruvec, gen))
+			new_flags |= BIT(PG_active);
+	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
 
 	lru_gen_update_size(lruvec, page, gen, -1);
 	list_del(&page->lru);
