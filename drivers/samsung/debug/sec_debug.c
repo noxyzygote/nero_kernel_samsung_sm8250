@@ -22,6 +22,7 @@
 #include <linux/init.h>
 #include <linux/input/qpnp-power-on.h>
 #include <linux/kernel_stat.h>
+#include <linux/kmsg_dump.h>
 #include <linux/module.h>
 #include <linux/nmi.h>
 #include <linux/notifier.h>
@@ -717,6 +718,8 @@ static int sec_debug_panic_handler(struct notifier_block *nb,
 
 	if (!sec_debug_is_enabled()) {
 #ifdef CONFIG_SEC_DEBUG_LOW_LOG
+		printk_safe_flush_on_panic();
+		kmsg_dump(KMSG_DUMP_PANIC);
 		__sec_debug_hw_reset();
 #endif
 		/* SEC will get reset_summary.html in debug low.
@@ -736,6 +739,10 @@ static int sec_debug_panic_handler(struct notifier_block *nb,
 		dump_memory_info();
 		dump_cpu_stat();
 	}
+
+	/* Flush printk buffers and dump to pstore/ramoops before hard reset */
+	printk_safe_flush_on_panic();
+	kmsg_dump(KMSG_DUMP_PANIC);
 
 	/* save context here so that function call after this point doesn't
 	 * corrupt stacks below the saved sp
