@@ -1677,7 +1677,7 @@ static void wake_nocb_gp(struct rcu_data *rdp, bool force,
  * however, LAZY_FLUSH_JIFFIES will ensure no lazy callbacks are
  * left unsubmitted to RCU after those many jiffies.
  */
-#define LAZY_FLUSH_JIFFIES (10 * HZ)
+#define LAZY_FLUSH_JIFFIES (3 * HZ)
 static unsigned long jiffies_till_flush = LAZY_FLUSH_JIFFIES;
 
 #ifdef CONFIG_RCU_LAZY

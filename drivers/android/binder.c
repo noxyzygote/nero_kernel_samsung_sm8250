@@ -557,14 +557,19 @@ binder_select_thread_ilocked(struct binder_proc *proc)
  * to handle the work (if they don't have a thread already),
  * and pass the result into the @thread parameter.
  */
+static __always_inline bool binder_sender_is_latency_critical(void)
+{
+	return task_is_critical() || uclamp_latency_sensitive(current);
+}
+
 static void binder_wakeup_thread_ilocked(struct binder_proc *proc,
 					 struct binder_thread *thread,
 					 bool sync)
 {
 	assert_spin_locked(&proc->inner_lock);
 
-	/* Force sync wakeup when the sender is a critical task */
-	if (task_is_critical())
+	/* Force sync wakeup when sender is a critical or top-app task */
+	if (binder_sender_is_latency_critical())
 		sync = true;
 
 	if (thread) {
@@ -728,7 +733,7 @@ static void binder_transaction_priority(struct binder_thread *thread,
 		return;
 	t->set_priority_called = true;
 
-	if (!task_is_critical() &&
+	if (!binder_sender_is_latency_critical() &&
 	    !node->inherit_rt && is_rt_policy(desired.sched_policy)) {
                 desired.prio = NICE_TO_PRIO(-10);
 		desired.sched_policy = SCHED_NORMAL;
@@ -766,7 +771,7 @@ static void binder_transaction_priority(struct binder_thread *thread,
 	}
 	spin_unlock(&thread->prio_lock);
 
-	if (task_is_critical())
+	if (binder_sender_is_latency_critical())
 		binder_do_set_priority(thread, &desired, false);
 	else
 		binder_set_priority(thread, &desired);
