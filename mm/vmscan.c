@@ -178,11 +178,10 @@ struct scan_control {
 #endif
 
 /*
- * From 0 .. 200 (with CONFIG_INCREASE_MAXIMUM_SWAPPINESS). Higher means more
- * swappy; under MGLRU with fast LZ4 ZRAM, 140 favors swapping cold anonymous
- * pages over evicting hot file-backed UI/game/app pages.
+ * From 0 .. 200 (with CONFIG_INCREASE_MAXIMUM_SWAPPINESS). 100 balances
+ * anonymous LZ4 ZRAM swapping and file page cache reclaim on SM8250.
  */
-int vm_swappiness = 180;
+int vm_swappiness = 100;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
