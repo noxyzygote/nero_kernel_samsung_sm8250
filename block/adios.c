@@ -88,7 +88,7 @@
 
 // Global variable to control the latency
 static u64 default_global_latency_window            =  8000000ULL;
-static u64 default_global_latency_window_rotational = 22000000ULL;
+static u64 default_global_latency_window_rotational =  8000000ULL;
 // Ratio below which batch queues should be refilled
 static u8  default_bq_refill_below_ratio = 35;
 // Maximum latency sample to input
