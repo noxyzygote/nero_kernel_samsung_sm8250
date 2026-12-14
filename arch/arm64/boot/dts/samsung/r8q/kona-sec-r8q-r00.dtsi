@@ -116,7 +116,12 @@
 	status = "disabled";
 };
 
-/* Camera RBIN trimmed to 96 MB (32 MB aligned) to return +404 MB to Android */
+/* Disable camera RBIN carveout on r8q to return 100% of RAM to Android */
 &camera_mem {
-	rbin_size = <0x06000000>;
+	status = "disabled";
+};
+
+&camera_heap {
+	/delete-property/ memory-region;
+	qcom,ion-heap-type = "SYSTEM";
 };

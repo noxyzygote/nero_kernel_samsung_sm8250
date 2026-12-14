@@ -163,6 +163,9 @@ static int msm_ion_get_heap_dt_data(struct device_node *node,
 	struct device_node *pnode;
 	int ret = -EINVAL;
 
+	if (heap->type == ION_HEAP_TYPE_SYSTEM)
+		return 0;
+
 	pnode = of_parse_phandle(node, "memory-region", 0);
 	if (pnode) {
 		const __be32 *basep;

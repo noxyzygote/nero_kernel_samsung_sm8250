@@ -68,7 +68,7 @@
 	};
 
 	qcom,ion {
-		qcom,ion-heap@30 { /* CAMERA HEAP  */
+		camera_heap: qcom,ion-heap@30 { /* CAMERA HEAP  */
 			reg = <30>;
 			memory-region = <&camera_mem>;
 			qcom,ion-heap-type = "RBIN";

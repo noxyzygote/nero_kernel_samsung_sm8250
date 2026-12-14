@@ -5483,9 +5483,46 @@ static ssize_t enabled_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 static struct kobj_attribute lru_gen_enabled_attr = __ATTR_RW(enabled);
 
+#ifdef CONFIG_SWAP
+/*
+ * Target MemAvailable percentage for proactive cold-anon ZRAM compression.
+ * 61% (~3.48 GB on 5.7 GB RAM) keeps >3.0 GB comfortably free in Android 13
+ * while compressing only cold anonymous pages via SWAPPINESS_ANON_ONLY
+ * (leaving 100% of file page cache and hot foreground/game anon untouched).
+ * Set to 0 to disable.
+ */
+static unsigned int lru_gen_proactive_anon_pct __read_mostly = 61;
+
+static ssize_t proactive_anon_pct_show(struct kobject *kobj,
+				       struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 READ_ONCE(lru_gen_proactive_anon_pct));
+}
+
+static ssize_t proactive_anon_pct_store(struct kobject *kobj,
+					struct kobj_attribute *attr,
+					const char *buf, size_t len)
+{
+	unsigned int val;
+
+	if (kstrtouint(buf, 0, &val) || val > 80)
+		return -EINVAL;
+
+	WRITE_ONCE(lru_gen_proactive_anon_pct, val);
+	return len;
+}
+
+static struct kobj_attribute lru_gen_proactive_anon_attr =
+	__ATTR_RW(proactive_anon_pct);
+#endif
+
 static struct attribute *lru_gen_attrs[] = {
 	&lru_gen_min_ttl_attr.attr,
 	&lru_gen_enabled_attr.attr,
+#ifdef CONFIG_SWAP
+	&lru_gen_proactive_anon_attr.attr,
+#endif
 	NULL
 };
 
@@ -5913,6 +5950,227 @@ void lru_gen_exit_memcg(struct mem_cgroup *memcg)
 
 #endif /* CONFIG_MEMCG */
 
+#ifdef CONFIG_SWAP
+#define PROACTIVE_ANON_BOOT_DELAY	(30 * HZ)
+#define PROACTIVE_ANON_INTERVAL		msecs_to_jiffies(2500)
+#define PROACTIVE_ANON_AGE_WAIT		msecs_to_jiffies(5500)
+#define PROACTIVE_ANON_IDLE_BACKOFF	msecs_to_jiffies(6000)
+#define PROACTIVE_ANON_AGE_INTERVAL	(5 * HZ)
+#define PROACTIVE_ANON_MIN_SWAP_PAGES	(512UL << (20 - PAGE_SHIFT))
+#define PROACTIVE_ANON_MIN_ANON_PAGES	(256UL << (20 - PAGE_SHIFT))
+#define PROACTIVE_ANON_BATCH_PAGES	(64UL << (20 - PAGE_SHIFT))
+#define PROACTIVE_ANON_MIN_LRUVEC_PAGES	(16UL << (20 - PAGE_SHIFT))
+
+static unsigned long proactive_anon_lruvec_pages(struct lruvec *lruvec)
+{
+	int gen, zone;
+	unsigned long seq;
+	unsigned long total = 0;
+	struct lru_gen_struct *lrugen = &lruvec->lrugen;
+	DEFINE_MAX_SEQ(lruvec);
+	DEFINE_MIN_SEQ(lruvec);
+
+	for (seq = min_seq[LRU_GEN_ANON]; seq <= max_seq; seq++) {
+		gen = lru_gen_from_seq(seq);
+		for (zone = 0; zone < MAX_NR_ZONES; zone++)
+			total += max(READ_ONCE(lrugen->nr_pages[gen][LRU_GEN_ANON][zone]), 0L);
+	}
+
+	return total;
+}
+
+static void proactive_anon_evict_lruvec(struct lruvec *lruvec,
+					struct scan_control *sc,
+					unsigned long nr_to_reclaim,
+					unsigned long high_target)
+{
+	unsigned long scanned = 0;
+	unsigned long scan_cap = nr_to_reclaim * 2;
+
+	while (sc->nr_reclaimed < nr_to_reclaim && scanned < scan_cap) {
+		int delta;
+
+		if (kthread_should_stop() || freezing(current))
+			break;
+		if (si_mem_available() >= (long)high_target)
+			break;
+		if (get_nr_swap_pages() <= (long)PROACTIVE_ANON_MIN_SWAP_PAGES)
+			break;
+
+		delta = evict_pages(MAX_LRU_BATCH, lruvec, sc, SWAPPINESS_ANON_ONLY);
+		if (!delta)
+			break;
+
+		scanned += delta;
+		cond_resched();
+	}
+}
+
+static void proactive_anon_reclaim_lruvec(struct lruvec *lruvec,
+					  struct scan_control *sc,
+					  unsigned long nr_to_reclaim,
+					  unsigned long high_target,
+					  bool *did_age)
+{
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	struct lru_gen_struct *lrugen = &lruvec->lrugen;
+	DEFINE_MAX_SEQ(lruvec);
+	DEFINE_MIN_SEQ(lruvec);
+
+	if (mem_cgroup_below_min(NULL, memcg))
+		return;
+
+	if (min_seq[LRU_GEN_ANON] + MIN_NR_GENS <= max_seq) {
+		proactive_anon_evict_lruvec(lruvec, sc, nr_to_reclaim, high_target);
+		return;
+	}
+
+	/*
+	 * All anon pages are in the newest generations; gently age via PTE
+	 * accessed-bit walk once the newest gen is >=5s old so hot foreground
+	 * and game pages stay promoted while cold background anon pages age out.
+	 */
+	if (proactive_anon_lruvec_pages(lruvec) < PROACTIVE_ANON_MIN_LRUVEC_PAGES)
+		return;
+
+	if (time_is_before_jiffies(READ_ONCE(lrugen->timestamps[lru_gen_from_seq(max_seq)]) +
+				   PROACTIVE_ANON_AGE_INTERVAL)) {
+		if (try_to_inc_max_seq(lruvec, max_seq, sc, SWAPPINESS_ANON_ONLY, false)) {
+			*did_age = true;
+			max_seq = READ_ONCE(lrugen->max_seq);
+			min_seq[LRU_GEN_ANON] = READ_ONCE(lrugen->min_seq[LRU_GEN_ANON]);
+			if (min_seq[LRU_GEN_ANON] + MIN_NR_GENS <= max_seq)
+				proactive_anon_evict_lruvec(lruvec, sc, nr_to_reclaim, high_target);
+		}
+	}
+}
+
+static unsigned long proactive_anon_run(unsigned long high_target, bool *did_age)
+{
+	int nid;
+	unsigned int pflags;
+	struct blk_plug plug;
+	struct reclaim_state rs = {};
+	struct scan_control sc = {
+		.nr_to_reclaim = PROACTIVE_ANON_BATCH_PAGES,
+		.may_writepage = true,
+		.may_unmap = true,
+		.may_swap = true,
+		.reclaim_idx = MAX_NR_ZONES - 1,
+		.gfp_mask = GFP_KERNEL,
+		.priority = DEF_PRIORITY,
+	};
+
+	set_task_reclaim_state(current, &rs);
+	pflags = memalloc_noreclaim_save();
+	lru_add_drain();
+	blk_start_plug(&plug);
+	set_mm_walk(NULL, true);
+
+	for_each_online_node(nid) {
+		if (mem_cgroup_disabled()) {
+			proactive_anon_reclaim_lruvec(&NODE_DATA(nid)->lruvec, &sc,
+						      PROACTIVE_ANON_BATCH_PAGES,
+						      high_target, did_age);
+		} else {
+			struct mem_cgroup *memcg = mem_cgroup_iter(NULL, NULL, NULL);
+
+			while (memcg) {
+				struct lruvec *lruvec = get_lruvec(memcg, nid);
+
+				proactive_anon_reclaim_lruvec(lruvec, &sc,
+							      PROACTIVE_ANON_BATCH_PAGES,
+							      high_target, did_age);
+				if (sc.nr_reclaimed >= PROACTIVE_ANON_BATCH_PAGES ||
+				    si_mem_available() >= (long)high_target ||
+				    kthread_should_stop() || freezing(current)) {
+					mem_cgroup_iter_break(NULL, memcg);
+					break;
+				}
+				memcg = mem_cgroup_iter(NULL, memcg, NULL);
+			}
+		}
+
+		if (sc.nr_reclaimed >= PROACTIVE_ANON_BATCH_PAGES ||
+		    si_mem_available() >= (long)high_target ||
+		    kthread_should_stop() || freezing(current))
+			break;
+	}
+
+	clear_mm_walk();
+	blk_finish_plug(&plug);
+	memalloc_noreclaim_restore(pflags);
+	set_task_reclaim_state(current, NULL);
+
+	return sc.nr_reclaimed;
+}
+
+static int kproactive_anon_fn(void *unused)
+{
+	int cpu;
+	cpumask_t silver_mask;
+	bool active = false;
+
+	set_freezable();
+	set_user_nice(current, 15);
+
+	cpumask_clear(&silver_mask);
+	for (cpu = 0; cpu < min_t(int, 4, nr_cpu_ids); cpu++)
+		cpumask_set_cpu(cpu, &silver_mask);
+	set_cpus_allowed_ptr(current, &silver_mask);
+
+	freezable_schedule_timeout_interruptible(PROACTIVE_ANON_BOOT_DELAY);
+
+	while (!kthread_should_stop()) {
+		unsigned int pct = READ_ONCE(lru_gen_proactive_anon_pct);
+		unsigned long sleep_jiffies = PROACTIVE_ANON_INTERVAL;
+
+		if (!pct || !lru_gen_enabled() || !totalram_pages) {
+			active = false;
+			freezable_schedule_timeout_interruptible(PROACTIVE_ANON_IDLE_BACKOFF);
+			continue;
+		}
+
+		{
+			unsigned long high_target = totalram_pages * pct / 100;
+			unsigned long low_pct = pct > 3 ? pct - 3 : pct;
+			unsigned long low_target = totalram_pages * low_pct / 100;
+			long avail = si_mem_available();
+			long swap_free = get_nr_swap_pages();
+			unsigned long anon_total =
+				global_node_page_state(NR_ACTIVE_ANON) +
+				global_node_page_state(NR_INACTIVE_ANON);
+
+			if (!active && avail < (long)low_target)
+				active = true;
+			else if (active && avail >= (long)high_target)
+				active = false;
+
+			if (active &&
+			    swap_free > (long)PROACTIVE_ANON_MIN_SWAP_PAGES &&
+			    anon_total > PROACTIVE_ANON_MIN_ANON_PAGES) {
+				bool did_age = false;
+				unsigned long reclaimed =
+					proactive_anon_run(high_target, &did_age);
+
+				if (reclaimed > 0)
+					sleep_jiffies = PROACTIVE_ANON_INTERVAL;
+				else if (did_age)
+					sleep_jiffies = PROACTIVE_ANON_AGE_WAIT;
+				else
+					sleep_jiffies = PROACTIVE_ANON_IDLE_BACKOFF;
+			} else {
+				sleep_jiffies = PROACTIVE_ANON_INTERVAL;
+			}
+		}
+
+		freezable_schedule_timeout_interruptible(sleep_jiffies);
+	}
+
+	return 0;
+}
+#endif /* CONFIG_SWAP */
+
 static int __init init_lru_gen(void)
 {
 	BUILD_BUG_ON(MIN_NR_GENS + 1 >= MAX_NR_GENS);
@@ -5923,6 +6181,11 @@ static int __init init_lru_gen(void)
 
 	debugfs_create_file("lru_gen", 0644, NULL, NULL, &lru_gen_rw_fops);
 	debugfs_create_file("lru_gen_full", 0444, NULL, NULL, &lru_gen_ro_fops);
+
+#ifdef CONFIG_SWAP
+	if (IS_ERR(kthread_run(kproactive_anon_fn, NULL, "kproactive_anon")))
+		pr_err("lru_gen: failed to start kproactive_anon\n");
+#endif
 
 	return 0;
 };

@@ -883,11 +883,11 @@ struct ion_heap *ion_system_heap_create(struct ion_platform_heap *data)
 	mutex_init(&heap->split_page_mutex);
 
 	heap->heap.debug_show = ion_system_heap_debug_show;
-	if (!system_heap) {
+	if (!system_heap && data->id == ION_SYSTEM_HEAP_ID) {
 		system_heap = heap;
 		show_mem_extra_notifier_register(&ion_system_heap_nb);
 		show_mem_extra_notifier_register(&ion_system_heap_pool_nb);
-	} else {
+	} else if (data->id == ION_SYSTEM_HEAP_ID) {
 		pr_err("system_heap had been already created\n");
 	}
 	return &heap->heap;
