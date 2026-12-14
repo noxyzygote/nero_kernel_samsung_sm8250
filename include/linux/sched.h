@@ -2220,6 +2220,12 @@ static inline void set_wake_up_idle(bool enabled)
 #ifdef CONFIG_SMP
 /* Returns effective CPU energy utilization, as seen by the scheduler */
 unsigned long sched_cpu_util(int cpu);
+bool uclamp_latency_sensitive(struct task_struct *p);
+#else
+static inline bool uclamp_latency_sensitive(struct task_struct *p)
+{
+	return false;
+}
 #endif /* CONFIG_SMP */
 
 #endif

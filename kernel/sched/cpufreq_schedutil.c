@@ -14,7 +14,7 @@
 #include <linux/tick.h>
 #include <trace/events/power.h>
 
-#define IOWAIT_BOOST_MIN	(SCHED_CAPACITY_SCALE / 8)
+#define IOWAIT_BOOST_MIN	(SCHED_CAPACITY_SCALE / 4)
 /*
  * Cap the IO wait boost at 75% of the CPU capacity. IO completion latency is
  * dominated by the storage device, so the top (least efficient) OPPs only add
@@ -1027,7 +1027,7 @@ static int sugov_init(struct cpufreq_policy *policy)
 	 * the prime core drop quickly from its least efficient OPPs after bursts.
 	 */
 	if (policy->cpu == 4)
-		tunables->rate_limit_us = 3000;
+		tunables->rate_limit_us = 2500;
 	else if (policy->cpu == 7)
 		tunables->rate_limit_us = 1500;
 	else
@@ -1042,9 +1042,9 @@ static int sugov_init(struct cpufreq_policy *policy)
 	if (policy->cpu == 0)
 		tunables->response_time_ms = 4;
 	else if (policy->cpu == 4)
-		tunables->response_time_ms = 20;
+		tunables->response_time_ms = 16;
 	else if (policy->cpu == 7)
-		tunables->response_time_ms = 32;
+		tunables->response_time_ms = 28;
 	else
 		tunables->response_time_ms = sugov_calc_freq_response_ms(sg_policy);
 

@@ -120,18 +120,22 @@ static DEFINE_RWLOCK(binfmt_lock);
 #define ZYGOTE64_BIN "/system/bin/app_process64"
 static struct signal_struct *zygote32_sig;
 static struct signal_struct *zygote64_sig;
+static struct signal_struct *webview_zygote_sig;
 static atomic_t zygote32_pid;
 static atomic_t zygote64_pid;
+static atomic_t webview_zygote_pid;
 
 bool task_is_zygote(struct task_struct *p)
 {
-	return p->signal == zygote32_sig || p->signal == zygote64_sig;
+	return p->signal == zygote32_sig || p->signal == zygote64_sig ||
+		(webview_zygote_sig && p->signal == webview_zygote_sig);
 }
 
 bool is_zygote_pid(pid_t pid)
 {
 	return atomic_read(&zygote32_pid) == pid ||
-		atomic_read(&zygote64_pid) == pid;
+		atomic_read(&zygote64_pid) == pid ||
+		(pid && atomic_read(&webview_zygote_pid) == pid);
 }
 
 void __register_binfmt(struct linux_binfmt * fmt, int insert)
@@ -1939,6 +1943,18 @@ static int do_execveat_common(int fd, struct filename *filename,
 			zygote32_sig = current->signal;
 		else if (unlikely(!strcmp(filename->name, ZYGOTE64_BIN)))
 			zygote64_sig = current->signal;
+	} else {
+		pid_t ppid;
+
+		rcu_read_lock();
+		ppid = rcu_dereference(current->real_parent)->pid;
+		rcu_read_unlock();
+		if (unlikely(is_zygote_pid(ppid) &&
+			     (!strcmp(filename->name, ZYGOTE64_BIN) ||
+			      !strcmp(filename->name, ZYGOTE32_BIN)))) {
+			webview_zygote_sig = current->signal;
+			atomic_set(&webview_zygote_pid, current->pid);
+		}
 	}
 
 	if (capable(CAP_SYS_ADMIN)) {

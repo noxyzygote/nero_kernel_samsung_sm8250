@@ -10,6 +10,7 @@
 #include <linux/input.h>
 #include <linux/kthread.h>
 #include <linux/msm_drm_notify.h>
+#include <linux/pm_qos.h>
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <drm/drm_panel.h>
@@ -25,13 +26,15 @@ enum {
 	MAX_BOOST
 };
 
-#define INPUT_BOOST_COALESCE_MS 25
+#define INPUT_BOOST_COALESCE_MS 16
+#define BOOST_CPU_DMA_LATENCY_US 400
 
 struct boost_drv {
 	struct delayed_work input_unboost;
 	struct delayed_work max_unboost;
 	struct notifier_block cpu_notif;
 	struct notifier_block msm_drm_notif;
+	struct pm_qos_request qos_req;
 	wait_queue_head_t boost_waitq;
 	atomic_long_t max_boost_expires;
 	unsigned long last_input_jiffies;
@@ -193,6 +196,13 @@ static int cpu_boost_thread(void *data)
 			break;
 
 		old_state = curr_state;
+		if (!(curr_state & BIT(SCREEN_OFF)) &&
+		    (curr_state & (BIT(INPUT_BOOST) | BIT(MAX_BOOST))))
+			pm_qos_update_request(&b->qos_req,
+					      BOOST_CPU_DMA_LATENCY_US);
+		else
+			pm_qos_update_request(&b->qos_req,
+					      PM_QOS_DEFAULT_VALUE);
 		update_online_cpu_policy();
 	}
 
@@ -361,10 +371,14 @@ static int __init cpu_event_boost_init(void)
 	if (ret)
 		goto unregister_handler;
 
+	pm_qos_add_request(&b->qos_req, PM_QOS_CPU_DMA_LATENCY,
+			   PM_QOS_DEFAULT_VALUE);
+
 	thread = kthread_run(cpu_boost_thread, b, "cpu_boostd");
 	if (IS_ERR(thread)) {
 		ret = PTR_ERR(thread);
 		pr_err("Failed to start CPU boost thread, err: %d\n", ret);
+		pm_qos_remove_request(&b->qos_req);
 		goto unregister_fb_notif;
 	}
 

@@ -262,7 +262,7 @@ if DEVFREQ_BOOST
 
 config DEVFREQ_INPUT_BOOST_DURATION_MS
 	int "Input boost duration"
-	default "100"
+	default "120"
 	help
 	  Input boost duration in milliseconds for all boostable devices.
 
@@ -274,7 +274,7 @@ config DEVFREQ_WAKE_BOOST_DURATION_MS
 
 config DEVFREQ_CPU_LLCC_DDR_BW_BOOST_FREQ
 	int "Boost freq for cpu-llcc-ddr-bw device"
-	default "3879"
+	default "5161"
 	help
 	  Boost frequency for the MSM DDR bus.
 

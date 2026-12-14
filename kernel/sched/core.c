@@ -1503,14 +1503,19 @@ bool uclamp_boosted(struct task_struct *p)
 bool uclamp_latency_sensitive(struct task_struct *p)
 {
 #ifdef CONFIG_UCLAMP_TASK_GROUP
-	struct cgroup_subsys_state *css = task_css(p, cpu_cgrp_id);
+	struct cgroup_subsys_state *css;
 	struct task_group *tg;
+	bool ls = false;
 
-	if (!css)
-		return false;
-	tg = container_of(css, struct task_group, css);
+	rcu_read_lock();
+	css = task_css(p, cpu_cgrp_id);
+	if (css) {
+		tg = container_of(css, struct task_group, css);
+		ls = !!READ_ONCE(tg->latency_sensitive);
+	}
+	rcu_read_unlock();
 
-	return tg->latency_sensitive;
+	return ls;
 #else
 	return false;
 #endif
@@ -8249,8 +8254,8 @@ static void uclamp_set(struct cgroup_subsys_state *css)
 	int i;
 
 	static struct uclamp_param tgts[] = {
-		{"top-app",             "12", "max",  1},
-       		{"foreground",           "5",  "80",  0},
+		{"top-app",             "15", "max",  1},
+       		{"foreground",           "8",  "80",  0},
                 {"dex2oat",             "0",  "30",  0},
         	{"background",          "0",  "30",  0},
         	{"system-background",   "0",  "50",  0},

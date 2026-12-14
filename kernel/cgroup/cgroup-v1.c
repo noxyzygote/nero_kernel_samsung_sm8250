@@ -16,6 +16,7 @@
 #include <linux/cpu.h>
 #include <linux/binfmts.h>
 #include <linux/devfreq_boost.h>
+#include <linux/cpu_event_boost.h>
 
 #include <trace/events/cgroup.h>
 
@@ -545,11 +546,20 @@ static ssize_t __cgroup1_procs_write(struct kernfs_open_file *of,
 
 	ret = cgroup_attach_task(cgrp, task, threadgroup);
 
-	/* This covers boosting for app launches and app transitions */
-	if (!ret && !threadgroup &&
-		!memcmp(of->kn->parent->name, "top-app", sizeof("top-app")) &&
-		is_zygote_pid(task->parent->pid)) {
-		devfreq_boost_kick_max(DEVFREQ_CPU_LLCC_DDR_BW, 500);
+	/* This covers boosting for app launches, cold opens, and app transitions */
+	if (!ret &&
+	    !memcmp(of->kn->parent->name, "top-app", sizeof("top-app"))) {
+		bool boost = threadgroup;
+
+		if (!boost) {
+			rcu_read_lock();
+			boost = is_zygote_pid(rcu_dereference(task->real_parent)->pid);
+			rcu_read_unlock();
+		}
+		if (boost) {
+			devfreq_boost_kick_max(DEVFREQ_CPU_LLCC_DDR_BW, 450);
+			cpu_event_boost_kick_max(450);
+		}
 	}
 
 out_finish:

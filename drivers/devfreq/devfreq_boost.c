@@ -20,7 +20,7 @@ enum {
 	MAX_BOOST
 };
 
-#define DEVFREQ_INPUT_COALESCE_MS 25
+#define DEVFREQ_INPUT_COALESCE_MS 16
 
 struct boost_dev {
 	struct devfreq *df;

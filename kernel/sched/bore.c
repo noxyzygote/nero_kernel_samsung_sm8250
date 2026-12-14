@@ -9,6 +9,7 @@
  *  - Heterogeneous big.LITTLE capacity-aware burst time normalization
  *  - Reduced fork burst-cache scan footprint and bounded RCU-safe traversal
  */
+#include <linux/binfmts.h>
 #include <linux/cpuset.h>
 #include <linux/jump_label.h>
 #include <linux/sched/task.h>
@@ -173,6 +174,8 @@ void update_curr_bore(struct task_struct *p, u64 delta_exec)
 {
 	struct bore_ctx *ctx = &p->bore;
 	u32 curr_penalty;
+	u64 burst_time;
+	bool lat_sens;
 
 	if (unlikely(ctx->stop_update) || unlikely(p->flags & PF_KTHREAD))
 		return;
@@ -196,7 +199,12 @@ void update_curr_bore(struct task_struct *p, u64 delta_exec)
 #endif
 
 	ctx->burst_time += delta_exec;
-	curr_penalty = ctx->curr_penalty = calc_burst_penalty(ctx->burst_time);
+	lat_sens = uclamp_latency_sensitive(p);
+	burst_time = lat_sens ? (ctx->burst_time >> 2) : ctx->burst_time;
+	curr_penalty = calc_burst_penalty(burst_time);
+	if (lat_sens && curr_penalty > (4U << 8))
+		curr_penalty = 4U << 8;
+	ctx->curr_penalty = curr_penalty;
 
 	if (curr_penalty <= ctx->prev_penalty)
 		return;
@@ -433,11 +441,15 @@ void task_fork_bore(struct task_struct *p,
 		return;
 	}
 
-	rcu_read_lock();
-	inherited_penalty = (clone_flags & CLONE_THREAD) ?
-		inherit_from_thread_group(parent, now) :
-		inherit_penalty_fn(parent, clone_flags, now);
-	rcu_read_unlock();
+	if (uclamp_latency_sensitive(parent) || task_is_zygote(parent)) {
+		inherited_penalty = 0;
+	} else {
+		rcu_read_lock();
+		inherited_penalty = (clone_flags & CLONE_THREAD) ?
+			inherit_from_thread_group(parent, now) :
+			inherit_penalty_fn(parent, clone_flags, now);
+		rcu_read_unlock();
+	}
 
 	if (ctx->prev_penalty < inherited_penalty)
 		ctx->prev_penalty = inherited_penalty;
