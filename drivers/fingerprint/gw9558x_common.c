@@ -249,6 +249,7 @@ static const struct file_operations gw9558_fops = {
 	.release =	gw9558_release,
 };
 
+#ifdef CONFIG_SENSORS_FINGERPRINT_DEBUG_TIMER
 static void gw9558_work_func_debug(struct work_struct *work)
 {
 	struct gf_device *gf_dev = NULL;
@@ -293,6 +294,11 @@ static int gw9558_set_timer(struct gf_device *gf_dev)
 	INIT_WORK(&gf_dev->work_debug, gw9558_work_func_debug);
 	return 0;
 }
+#else
+static void gw9558_enable_debug_timer(struct gf_device *gf_dev) {}
+static void gw9558_disable_debug_timer(struct gf_device *gf_dev) {}
+static int gw9558_set_timer(struct gf_device *gf_dev) { return 0; }
+#endif
 
 void gw9558_hw_power_enable(struct gf_device *gf_dev, u8 onoff)
 {

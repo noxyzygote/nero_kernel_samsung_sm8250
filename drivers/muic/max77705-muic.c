@@ -2579,7 +2579,7 @@ int max77705_muic_probe(struct max77705_usbc_platform_data *usbc_data)
 	muic_register_usb_notifier(muic_data);
 
 	INIT_DELAYED_WORK(&(muic_data->debug_work), max77705_muic_print_reg_log);
-	schedule_delayed_work(&(muic_data->debug_work), msecs_to_jiffies(10000));
+	/* Periodic 60s MUIC register debug polling disabled to avoid idle CPU/I2C wakeups */
 
 	return 0;
 
@@ -2702,10 +2702,8 @@ int max77705_muic_suspend(struct max77705_usbc_platform_data *usbc_data)
 
 int max77705_muic_resume(struct max77705_usbc_platform_data *usbc_data)
 {
-	struct max77705_muic_data *muic_data = usbc_data->muic_data;
-
 	pr_info("%s:%s\n", MUIC_DEV_NAME, __func__);
-	schedule_delayed_work(&(muic_data->debug_work), msecs_to_jiffies(1500));
+	/* Periodic MUIC register debug polling disabled */
 
 	return 0;
 }
