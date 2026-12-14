@@ -2428,7 +2428,7 @@ static bool pte_map_lock(struct vm_fault *vmf)
 		goto out;
 
 	pmdval = READ_ONCE(*vmf->pmd);
-	if (!pmd_same(pmdval, vmf->orig_pmd))
+	if (pmd_val(pmdval) != pmd_val(vmf->orig_pmd))
 		goto out;
 
 	vmf->ptl = pte_lockptr(vmf->vma->vm_mm, &pmdval);
