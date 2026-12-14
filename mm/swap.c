@@ -357,63 +357,6 @@ static void __lru_cache_activate_page(struct page *page)
 	put_cpu_var(lru_add_pvec);
 }
 
-#ifdef CONFIG_LRU_GEN
-static void lru_gen_inc_refs(struct page *page)
-{
-	unsigned long new_flags, old_flags = READ_ONCE(page->flags);
-
-	if (PageUnevictable(page))
-		return;
-
-	/* see the comment on LRU_REFS_FLAGS */
-	if (!PageReferenced(page)) {
-		set_mask_bits(&page->flags, LRU_REFS_MASK, BIT(PG_referenced));
-		return;
-	}
-
-	do {
-		old_flags = READ_ONCE(page->flags);
-		if ((old_flags & LRU_REFS_MASK) == LRU_REFS_MASK) {
-			if (!PageWorkingset(page))
-				SetPageWorkingset(page);
-			return;
-		}
-
-		new_flags = old_flags + BIT(LRU_REFS_PGOFF);
-	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
-}
-
-static bool lru_gen_clear_refs(struct page *page)
-{
-	struct lru_gen_struct *lrugen;
-	int gen = page_lru_gen(page);
-	int type = page_is_file_cache(page);
-	bool coldest;
-
-	if (gen < 0)
-		return true;
-
-	set_mask_bits(&page->flags, LRU_REFS_FLAGS | BIT(PG_workingset), 0);
-
-	rcu_read_lock();
-	lrugen = &mem_cgroup_page_lruvec(page, page_pgdat(page))->lrugen;
-	/* whether can do without shuffling under the LRU lock */
-	coldest = gen == lru_gen_from_seq(READ_ONCE(lrugen->min_seq[type]));
-	rcu_read_unlock();
-
-	return coldest;
-}
-#else
-static void lru_gen_inc_refs(struct page *page)
-{
-}
-
-static bool lru_gen_clear_refs(struct page *page)
-{
-	return false;
-}
-#endif /* CONFIG_LRU_GEN */
-
 /*
  * Mark a page as having seen activity.
  *
@@ -429,7 +372,8 @@ void mark_page_accessed(struct page *page)
 	page = compound_head(page);
 
 	if (lru_gen_enabled()) {
-		lru_gen_inc_refs(page);
+		if (!PageUnevictable(page))
+			page_inc_lru_refs(page, 0);
 		return;
 	}
 
@@ -460,11 +404,6 @@ EXPORT_SYMBOL(mark_page_accessed);
 static void __lru_cache_add(struct page *page)
 {
 	struct pagevec *pvec = &get_cpu_var(lru_add_pvec);
-
-	/* see the comment in lru_gen_add_page() */
-	if (lru_gen_enabled() && !PageUnevictable(page) && !PageActive(page) &&
-	    lru_gen_in_fault() && !(current->flags & PF_MEMALLOC))
-		SetPageActive(page);
 
 	get_page(page);
 	if (!pagevec_add(pvec, page) || PageCompound(page))
@@ -628,8 +567,7 @@ static void lru_lazyfree_fn(struct page *page, struct lruvec *lruvec,
 		del_page_from_lru_list(page, lruvec);
 		ClearPageActive(page);
 		if (lru_gen_enabled())
-			set_mask_bits(&page->flags,
-				      LRU_REFS_FLAGS | BIT(PG_workingset), 0);
+			__page_set_lru_refs(page, 0);
 		else
 			ClearPageReferenced(page);
 		/*
@@ -700,7 +638,7 @@ void deactivate_file_page(struct page *page)
 	if (PageUnevictable(page))
 		return;
 
-	if (lru_gen_enabled() && lru_gen_clear_refs(page))
+	if (lru_gen_enabled() && !page_reset_lru_refs(page))
 		return;
 
 	if (likely(get_page_unless_zero(page))) {
@@ -726,7 +664,7 @@ void deactivate_page(struct page *page)
 		return;
 
 	if (lru_gen_enabled()) {
-		if (lru_gen_clear_refs(page))
+		if (!page_reset_lru_refs(page))
 			return;
 	} else if (!PageActive(page)) {
 		return;

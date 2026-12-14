@@ -129,7 +129,7 @@ struct mem_cgroup_per_node {
 	struct lruvec_stat __percpu *lruvec_stat_cpu;
 	atomic_long_t		lruvec_stat[NR_VM_NODE_STAT_ITEMS];
 
-	unsigned long		lru_zone_size[MAX_NR_ZONES][NR_LRU_LISTS];
+	atomic_long_t		lru_zone_size[MAX_NR_ZONES][NR_LRU_LISTS];
 
 	struct mem_cgroup_reclaim_iter	iter[DEF_PRIORITY + 1];
 
@@ -664,12 +664,16 @@ static inline
 unsigned long mem_cgroup_get_lru_size(struct lruvec *lruvec, enum lru_list lru)
 {
 	struct mem_cgroup_per_node *mz;
-	unsigned long nr_pages = 0;
+	long nr_pages = 0;
 	int zid;
 
 	mz = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
-	for (zid = 0; zid < MAX_NR_ZONES; zid++)
-		nr_pages += mz->lru_zone_size[zid][lru];
+	for (zid = 0; zid < MAX_NR_ZONES; zid++) {
+		long val = atomic_long_read(&mz->lru_zone_size[zid][lru]);
+
+		if (val > 0)
+			nr_pages += val;
+	}
 	return nr_pages;
 }
 
@@ -678,9 +682,14 @@ unsigned long mem_cgroup_get_zone_lru_size(struct lruvec *lruvec,
 		enum lru_list lru, int zone_idx)
 {
 	struct mem_cgroup_per_node *mz;
+	long val;
 
 	mz = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
-	return READ_ONCE(mz->lru_zone_size[zone_idx][lru]);
+	val = atomic_long_read(&mz->lru_zone_size[zone_idx][lru]);
+	if (val < 0)
+		return 0;
+
+	return val;
 }
 
 void mem_cgroup_handle_over_high(void);
@@ -1690,5 +1699,34 @@ static inline void memcg_put_cache_ids(void)
 static inline void memcg_set_shrinker_bit(struct mem_cgroup *memcg,
 					  int nid, int shrinker_id) { }
 #endif /* CONFIG_MEMCG_KMEM */
+
+static inline struct lruvec *page_lruvec_live_get(struct page *page)
+{
+#ifdef CONFIG_MEMCG
+	struct pglist_data *pgdat = page_pgdat(page);
+	struct lruvec *lruvec;
+	struct mem_cgroup *memcg;
+
+	rcu_read_lock();
+	lruvec = mem_cgroup_page_lruvec(page, pgdat);
+	memcg = lruvec_memcg(lruvec);
+	while (unlikely(memcg && css_is_dying(&memcg->css))) {
+		memcg = parent_mem_cgroup(memcg);
+		if (!memcg)
+			memcg = root_mem_cgroup;
+		lruvec = mem_cgroup_lruvec(pgdat, memcg);
+	}
+	return lruvec;
+#else
+	return mem_cgroup_page_lruvec(page, page_pgdat(page));
+#endif
+}
+
+static inline void page_lruvec_live_put(struct lruvec *lruvec)
+{
+#ifdef CONFIG_MEMCG
+	rcu_read_unlock();
+#endif
+}
 
 #endif /* _LINUX_MEMCONTROL_H */

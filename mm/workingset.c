@@ -216,6 +216,13 @@ static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
 
 #ifdef CONFIG_LRU_GEN
 
+/*
+ * LRU refs uses LRU_REFS_WIDTH + 2 bits, the 2 bits being PG_workingset
+ * and PG_referenced. The lowest bit is recorded in the workingset field
+ * of the shadow entry (reusing pack_shadow()).
+ */
+#define LRU_REFS_BITS ((LRU_REFS_WIDTH + 2) - 1)
+
 void *lru_gen_eviction(struct page *page)
 {
 	int hist;
@@ -226,12 +233,11 @@ void *lru_gen_eviction(struct page *page)
 	int type = page_is_file_cache(page);
 	int delta = hpage_nr_pages(page);
 	int refs = page_lru_refs(page);
-	bool workingset = PageWorkingset(page);
-	int tier = lru_tier_from_refs(refs, workingset);
+	int tier = lru_tier_from_refs(refs);
 	struct mem_cgroup *memcg = page_memcg(page);
 	struct pglist_data *pgdat = page_pgdat(page);
 
-	BUILD_BUG_ON(LRU_GEN_WIDTH + LRU_REFS_WIDTH > BITS_PER_LONG - EVICTION_SHIFT);
+	BUILD_BUG_ON(LRU_GEN_WIDTH + LRU_REFS_BITS > BITS_PER_LONG - EVICTION_SHIFT);
 
 	/* Swap readahead pages can still be uncharged on this 4.19 baseline. */
 	if (!mem_cgroup_disabled() && !memcg)
@@ -240,12 +246,12 @@ void *lru_gen_eviction(struct page *page)
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	lrugen = &lruvec->lrugen;
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
-	token = (min_seq << LRU_REFS_WIDTH) | max(refs - 1, 0);
+	token = (min_seq << LRU_REFS_BITS) | (refs >> 1);
 
 	hist = lru_hist_from_seq(min_seq);
 	atomic_long_add(delta, &lrugen->evicted[hist][type][tier]);
 
-	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, workingset);
+	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, refs & 1);
 }
 
 /*
@@ -270,10 +276,10 @@ static bool lru_gen_test_recent(void *shadow, struct lruvec **lruvec,
 	*lruvec = mem_cgroup_lruvec(pgdat, memcg);
 
 	max_seq = READ_ONCE((*lruvec)->lrugen.max_seq);
-	max_seq &= EVICTION_MASK >> LRU_REFS_WIDTH;
-	evicted_seq = *token >> LRU_REFS_WIDTH;
+	max_seq &= EVICTION_MASK >> LRU_REFS_BITS;
+	evicted_seq = *token >> LRU_REFS_BITS;
 
-	return ((max_seq - evicted_seq) & (EVICTION_MASK >> LRU_REFS_WIDTH)) <
+	return ((max_seq - evicted_seq) & (EVICTION_MASK >> LRU_REFS_BITS)) <
 	       MAX_NR_GENS;
 }
 
@@ -302,21 +308,40 @@ void lru_gen_refault(struct page *page, void *shadow)
 	lrugen = &lruvec->lrugen;
 
 	hist = lru_hist_from_seq(READ_ONCE(lrugen->min_seq[type]));
-	refs = (token & (BIT(LRU_REFS_WIDTH) - 1)) + 1;
-	tier = lru_tier_from_refs(refs, workingset);
+	refs = ((token & (BIT(LRU_REFS_BITS) - 1)) << 1) + workingset;
+	tier = lru_tier_from_refs(refs);
 
 	atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
 
-	if (lru_gen_in_fault())
-		mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE, delta);
-
-	if (workingset) {
-		SetPageWorkingset(page);
-		mod_lruvec_state(lruvec, WORKINGSET_RESTORE, delta);
-	} else {
-		set_mask_bits(&page->flags, LRU_REFS_MASK,
-			      (refs - 1UL) << LRU_REFS_PGOFF);
+	/*
+	 * Activate a fault-driven refault page, which would have been
+	 * promoted had it stayed in memory.
+	 * On 4.19, file refaults run before lru_cache_add() (guaranteed
+	 * off-LRU), while anon swap-in refaults run in do_swap_page() after
+	 * lru_cache_add_anon() (page may already be on the LRU), so update
+	 * anon pages via lockless page_inc_lru_refs() to stay race-free.
+	 */
+	if (refs >= LRU_REFS_REFERENCED) {
+		if (type == LRU_GEN_FILE) {
+			if (lru_gen_in_fault()) {
+				SetPageActive(page);
+				mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE, delta);
+			}
+			__page_set_lru_refs(page, min(refs, LRU_REFS_PROTECTED));
+		} else {
+			if (lru_gen_in_fault()) {
+				mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE, delta);
+				page_inc_lru_refs(page, LRU_REF_FORCE);
+			} else {
+				page_inc_lru_refs(page, LRU_REF_MAPPED);
+			}
+			if (refs >= LRU_REFS_WORKINGSET)
+				page_inc_lru_refs(page, LRU_REF_MAPPED);
+		}
 	}
+
+	if (refs >= LRU_REFS_WORKINGSET)
+		mod_lruvec_state(lruvec, WORKINGSET_RESTORE, delta);
 unlock:
 	rcu_read_unlock();
 }

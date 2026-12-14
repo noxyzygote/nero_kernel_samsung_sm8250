@@ -26,6 +26,7 @@
 #include <linux/backing-dev.h>
 #include <linux/pagewalk.h>
 #include <linux/swap.h>
+#include <linux/mm_inline.h>
 #include <linux/swapops.h>
 #include <linux/shmem_fs.h>
 #include <linux/mmu_notifier.h>
@@ -318,6 +319,36 @@ static inline bool can_do_file_pageout(struct vm_area_struct *vma)
 		inode_permission(file_inode(vma->vm_file), MAY_WRITE) == 0;
 }
 
+static void madvise_cold_prep_page(struct page *page)
+{
+	test_and_clear_page_young(page);
+
+	/*
+	 * For MGLRU, deactivate_page() clears the refs count via
+	 * page_reset_lru_refs(); clearing PG_referenced directly would
+	 * corrupt the multi-bit refs encoding.
+	 */
+	if (!lru_gen_enabled()) {
+		ClearPageReferenced(page);
+		if (PageActive(page))
+			SetPageWorkingset(page);
+	}
+}
+
+static void madvise_pageout_prep_page(struct page *page)
+{
+	int refs = page_lru_refs(page);
+
+	/*
+	 * For MGLRU, drop refs below LRU_REFS_WORKINGSET and cap the rest at
+	 * LRU_REFS_WORKINGSET so the eviction shadow does not inflate hot
+	 * tier counters while preserving PSI workingset classification.
+	 */
+	if (lru_gen_enabled())
+		__page_set_lru_refs(page, refs >= LRU_REFS_WORKINGSET ?
+				    LRU_REFS_WORKINGSET : 0);
+}
+
 static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 				unsigned long addr, unsigned long end,
 				struct mm_walk *walk)
@@ -390,10 +421,10 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 			tlb_remove_pmd_tlb_entry(tlb, pmd, addr);
 		}
 
-		ClearPageReferenced(page);
-		test_and_clear_page_young(page);
+		madvise_cold_prep_page(page);
 		if (pageout) {
 			if (!isolate_lru_page(page)) {
+				madvise_pageout_prep_page(page);
 				if (PageUnevictable(page))
 					putback_lru_page(page);
 				else
@@ -478,16 +509,10 @@ regular_page:
 			tlb_remove_tlb_entry(tlb, pte, addr);
 		}
 
-		/*
-		 * We are deactivating a page for accelerating reclaiming.
-		 * VM couldn't reclaim the page unless we clear PG_young.
-		 * As a side effect, it makes confuse idle-page tracking
-		 * because they will miss recent referenced history.
-		 */
-		ClearPageReferenced(page);
-		test_and_clear_page_young(page);
+		madvise_cold_prep_page(page);
 		if (pageout) {
 			if (!isolate_lru_page(page)) {
+				madvise_pageout_prep_page(page);
 				if (PageUnevictable(page))
 					putback_lru_page(page);
 				else

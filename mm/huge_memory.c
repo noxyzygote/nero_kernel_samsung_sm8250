@@ -2184,8 +2184,9 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 			page = pmd_page(old_pmd);
 			if (!PageDirty(page) && pmd_dirty(old_pmd))
 				set_page_dirty(page);
-			if (!PageReferenced(page) && pmd_young(old_pmd))
-				SetPageReferenced(page);
+			if (pmd_young(old_pmd) &&
+			    !(vma->vm_flags & (VM_SEQ_READ | VM_RAND_READ)))
+				mark_page_accessed(page);
 			page_remove_rmap(page, true);
 			add_mm_counter(mm, mm_counter_file(page), -HPAGE_PMD_NR);
 			put_page(page);
