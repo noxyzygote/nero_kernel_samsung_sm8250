@@ -558,6 +558,7 @@ static ssize_t __cgroup1_procs_write(struct kernfs_open_file *of,
 		}
 		if (boost) {
 			devfreq_boost_kick_max(DEVFREQ_CPU_LLCC_DDR_BW, 450);
+			devfreq_boost_kick_max(DEVFREQ_GPU, 450);
 			cpu_event_boost_kick_max(450);
 		}
 	}

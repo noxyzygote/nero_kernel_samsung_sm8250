@@ -9,8 +9,8 @@
 #include <linux/msm_adreno_devfreq.h>
 #include "kgsl_pwrctrl.h"
 
-/* devfreq governor call window in usec (~1 frame at 120Hz) */
-#define KGSL_GOVERNOR_CALL_INTERVAL 8000
+/* devfreq governor call window in usec (half a 120Hz frame) */
+#define KGSL_GOVERNOR_CALL_INTERVAL 4000
 
 /* Power events to be tracked with history */
 #define KGSL_PWREVENT_STATE	0

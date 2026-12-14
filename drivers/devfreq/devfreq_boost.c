@@ -30,6 +30,7 @@ struct boost_dev {
 	atomic_long_t max_boost_expires;
 	unsigned long last_input_jiffies;
 	unsigned long boost_freq;
+	unsigned long max_boost_freq;
 	unsigned long state;
 };
 
@@ -41,7 +42,7 @@ struct df_boost_drv {
 static void devfreq_input_unboost(struct work_struct *work);
 static void devfreq_max_unboost(struct work_struct *work);
 
-#define BOOST_DEV_INIT(b, dev, freq) .devices[dev] = {				\
+#define BOOST_DEV_INIT(b, dev, freq, max_freq) .devices[dev] = {		\
 	.input_unboost =							\
 		__DELAYED_WORK_INITIALIZER((b).devices[dev].input_unboost,	\
 					   devfreq_input_unboost, 0),		\
@@ -50,12 +51,16 @@ static void devfreq_max_unboost(struct work_struct *work);
 					   devfreq_max_unboost, 0),		\
 	.boost_waitq =								\
 		__WAIT_QUEUE_HEAD_INITIALIZER((b).devices[dev].boost_waitq),	\
-	.boost_freq = freq							\
+	.boost_freq = freq,							\
+	.max_boost_freq = max_freq						\
 }
 
 static struct df_boost_drv df_boost_drv_g __read_mostly = {
 	BOOST_DEV_INIT(df_boost_drv_g, DEVFREQ_CPU_LLCC_DDR_BW,
-		       CONFIG_DEVFREQ_CPU_LLCC_DDR_BW_BOOST_FREQ)
+		       CONFIG_DEVFREQ_CPU_LLCC_DDR_BW_BOOST_FREQ, ULONG_MAX),
+	BOOST_DEV_INIT(df_boost_drv_g, DEVFREQ_GPU,
+		       CONFIG_DEVFREQ_GPU_BOOST_FREQ,
+		       CONFIG_DEVFREQ_GPU_MAX_BOOST_FREQ)
 };
 
 static void __devfreq_boost_kick(struct boost_dev *b)
@@ -153,17 +158,33 @@ static void devfreq_max_unboost(struct work_struct *work)
 
 static void devfreq_update_boosts(struct boost_dev *b, unsigned long state)
 {
-	struct devfreq *df = b->df;
+	struct devfreq *df = READ_ONCE(b->df);
+	unsigned long base_min, max_cap;
+
+	if (!df)
+		return;
 
 	mutex_lock(&df->lock);
+	/* Support both ascending (DDR) and descending (KGSL GPU) freq tables */
+	base_min = min(df->profile->freq_table[0],
+		       df->profile->freq_table[df->profile->max_state - 1]);
+	max_cap = df->max_freq ? df->max_freq : ULONG_MAX;
 	if (state & BIT(SCREEN_OFF)) {
-		df->min_freq = df->profile->freq_table[0];
+		df->min_freq = base_min;
 		df->max_boost = false;
+	} else if (state & BIT(MAX_BOOST)) {
+		if (b->max_boost_freq == ULONG_MAX) {
+			df->min_freq = min(b->boost_freq, max_cap);
+			df->max_boost = true;
+		} else {
+			df->min_freq = min(b->max_boost_freq, max_cap);
+			df->max_boost = false;
+		}
 	} else {
 		df->min_freq = state & BIT(INPUT_BOOST) ?
-			       min(b->boost_freq, df->max_freq) :
-			       df->profile->freq_table[0];
-		df->max_boost = state & BIT(MAX_BOOST);
+			       min(b->boost_freq, max_cap) :
+			       base_min;
+		df->max_boost = false;
 	}
 	update_devfreq(df);
 	mutex_unlock(&df->lock);

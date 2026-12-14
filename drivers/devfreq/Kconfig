@@ -274,9 +274,21 @@ config DEVFREQ_WAKE_BOOST_DURATION_MS
 
 config DEVFREQ_CPU_LLCC_DDR_BW_BOOST_FREQ
 	int "Boost freq for cpu-llcc-ddr-bw device"
-	default "5161"
+	default "10437"
 	help
 	  Boost frequency for the MSM DDR bus.
+
+config DEVFREQ_GPU_BOOST_FREQ
+	int "Input boost freq for GPU devfreq device (Hz)"
+	default "490000000"
+	help
+	  Input boost frequency for Adreno GPU on touch/UI events.
+
+config DEVFREQ_GPU_MAX_BOOST_FREQ
+	int "Max boost freq for GPU devfreq device (Hz)"
+	default "587000000"
+	help
+	  Boost frequency for Adreno GPU on cold app launch and transitions.
 
 endif
 

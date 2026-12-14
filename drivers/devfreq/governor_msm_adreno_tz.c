@@ -24,14 +24,13 @@ static DEFINE_SPINLOCK(sample_lock);
 static DEFINE_SPINLOCK(sample_load_lock);
 static DEFINE_SPINLOCK(suspend_lock);
 /*
- * FLOOR is 8msec (~1 frame at 120Hz) to stay responsive to high refresh rate
- * frame cadence while halving EL3 TrustZone SCM call & mutex overhead.
+ * FLOOR is 4msec (half of a 120Hz frame) for rapid GPU scaling in UI and games.
  */
-#define FLOOR		        8000
+#define FLOOR		        4000
 /*
- * MIN_BUSY is 1 msec for the sample to be sent
+ * MIN_BUSY is 400usec so brief UI animation and scroll frames trigger scaling.
  */
-#define MIN_BUSY		1000
+#define MIN_BUSY		400
 #define MAX_TZ_VERSION		0
 
 /*
@@ -667,15 +666,14 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		scm_data[1] = priv->bin.total_time;
 		if (refresh_rate > 60) {
 			/*
-			 * Apply a modest +18.75% busy-time bias for high
-			 * refresh rates so 120Hz UI stays fluid without
-			 * overshooting into power-hungry top OPPs.
+			 * Apply +50% busy-time bias for high refresh rates so
+			 * Adreno ramps eagerly on 120Hz UI and gaming frames.
 			 */
 			scm_data[2] = priv->bin.busy_time +
-				(priv->bin.busy_time >> 3) +
-				(priv->bin.busy_time >> 4);
+				(priv->bin.busy_time >> 1);
 		} else {
-			scm_data[2] = priv->bin.busy_time;
+			scm_data[2] = priv->bin.busy_time +
+				(priv->bin.busy_time >> 2);
 		}
 		scm_data[3] = context_count;
 		result = __secure_tz_update_entry3(scm_data, sizeof(scm_data),
@@ -688,16 +686,20 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		}
 
 		/*
-		 * At high refresh rates, ramp up one level through the
-		 * efficient lower/mid OPPs when utilization reaches 75%,
-		 * while letting TrustZone hysteresis govern the top OPPs.
+		 * Performance-first GPU ramp: step up by 1 OPP at >=35% busy
+		 * (even for light UI bursts) and jump 2 OPPs at >=65% busy.
 		 */
-		if (refresh_rate > 60 && level > 2 &&
-		    priv->bin.total_time &&
-		    (u64)priv->bin.busy_time * 4 >=
-		    (u64)priv->bin.total_time * 3 &&
-		    val == 0)
-			val = -1;
+		if (priv->bin.total_time && level > 0) {
+			u64 busy20 = (u64)priv->bin.busy_time * 20;
+
+			if (level > 1 &&
+			    busy20 >= (u64)priv->bin.total_time * 13 &&
+			    val > -2)
+				val = -2;
+			else if (busy20 >= (u64)priv->bin.total_time * 7 &&
+				 val >= 0)
+				val = -1;
+		}
 	}
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;

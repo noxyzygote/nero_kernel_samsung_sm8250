@@ -5,6 +5,7 @@
  */
 
 #include <linux/devfreq_cooling.h>
+#include <linux/devfreq_boost.h>
 #include <linux/slab.h>
 #include <linux/msm_kgsl.h>
 
@@ -725,7 +726,7 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	profile->initial_freq =
 		pwr->pwrlevels[pwr->num_pwrlevels - 1].gpu_freq;
 	/* Keep devfreq polling aligned with the KGSL update window. */
-	profile->polling_ms = 8;
+	profile->polling_ms = 4;
 
 	/* do not include the 'off' level or duplicate freq. levels */
 	for (i = 0; i < (pwr->num_pwrlevels - 1); i++)
@@ -802,6 +803,7 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	}
 
 	pwrscale->devfreqptr = devfreq;
+	devfreq_register_boost_device(DEVFREQ_GPU, devfreq);
 	pwrscale->cooling_dev = of_devfreq_cooling_register(
 					device->pdev->dev.of_node, devfreq);
 	if (IS_ERR(pwrscale->cooling_dev))

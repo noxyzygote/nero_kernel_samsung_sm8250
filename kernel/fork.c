@@ -2417,15 +2417,17 @@ long _do_fork(struct kernel_clone_args *args)
 	int trace = 0;
 	long nr;
 
-	/* Boost DDR bus & CPU when userspace launches an app or spawns a
+	/* Boost DDR bus, GPU & CPU when userspace launches an app or spawns a
 	 * top-app child process (e.g. new browser tab / WebView renderer)
 	 */
 	if (task_is_zygote(current)) {
 		devfreq_boost_kick_max(DEVFREQ_CPU_LLCC_DDR_BW, 500);
+		devfreq_boost_kick_max(DEVFREQ_GPU, 500);
 		cpu_event_boost_kick_max(500);
 	} else if (!(clone_flags & CLONE_THREAD) &&
 		   uclamp_latency_sensitive(current)) {
 		devfreq_boost_kick_max(DEVFREQ_CPU_LLCC_DDR_BW, 250);
+		devfreq_boost_kick_max(DEVFREQ_GPU, 250);
 		cpu_event_boost_kick_max(250);
 	}
 
