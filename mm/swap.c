@@ -519,7 +519,10 @@ static void lru_deactivate_file_fn(struct page *page, struct lruvec *lruvec,
 
 	del_page_from_lru_list(page, lruvec);
 	ClearPageActive(page);
-	ClearPageReferenced(page);
+	if (lru_gen_enabled())
+		__page_set_lru_refs(page, 0);
+	else
+		ClearPageReferenced(page);
 
 	if (PageWriteback(page) || PageDirty(page)) {
 		/*
@@ -551,7 +554,10 @@ static void lru_deactivate_fn(struct page *page, struct lruvec *lruvec,
 
 		del_page_from_lru_list(page, lruvec);
 		ClearPageActive(page);
-		ClearPageReferenced(page);
+		if (lru_gen_enabled())
+			__page_set_lru_refs(page, 0);
+		else
+			ClearPageReferenced(page);
 		add_page_to_lru_list(page, lruvec);
 
 		__count_vm_events(PGDEACTIVATE, hpage_nr_pages(page));

@@ -327,7 +327,7 @@ static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bo
 
 static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bool reclaiming)
 {
-	unsigned long flags;
+	unsigned long old_flags, new_flags, prev;
 	int gen, refs;
 	int type = page_is_file_cache(page);
 	int zone = page_zonenum(page);
@@ -335,21 +335,35 @@ static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bo
 	enum lru_list lru = type * LRU_INACTIVE_FILE;
 	unsigned long max_seq = READ_ONCE(lruvec->lrugen.max_seq);
 
-	flags = set_mask_bits(&page->flags, LRU_GEN_MASK, 0);
-	gen = lru_get_gen_flags(flags);
-	refs = lru_get_refs_flags(flags);
-	if (gen < 0)
-		return false;
-
-	VM_WARN_ON_ONCE_PAGE(PageActive(page), page);
-	VM_WARN_ON_ONCE_PAGE(PageUnevictable(page), page);
-
 	/*
-	 * For migration, compaction, or any other isolation of a hot page,
-	 * try best to retain its gen info via PG_active.
+	 * Note: on 4.19 set_mask_bits() returns the NEW value (not the old one
+	 * like 5.x/6.x), so use an explicit cmpxchg loop to capture old gen
+	 * and refs atomically while clearing LRU_GEN_MASK.
 	 */
-	if (!reclaiming && ((max_seq - gen) % MAX_NR_GENS) < MIN_NR_GENS)
-		SetPageActive(page);
+	old_flags = READ_ONCE(page->flags);
+	do {
+		gen = lru_get_gen_flags(old_flags);
+		if (gen < 0)
+			return false;
+
+		VM_WARN_ON_ONCE_PAGE(old_flags & BIT(PG_active), page);
+		VM_WARN_ON_ONCE_PAGE(old_flags & BIT(PG_unevictable), page);
+
+		new_flags = old_flags & ~LRU_GEN_MASK;
+		/*
+		 * For migration, compaction, or any other isolation of a hot
+		 * page, try best to retain its gen info via PG_active.
+		 */
+		if (!reclaiming && ((max_seq - gen) % MAX_NR_GENS) < MIN_NR_GENS)
+			new_flags |= BIT(PG_active);
+
+		prev = cmpxchg(&page->flags, old_flags, new_flags);
+		if (prev == old_flags)
+			break;
+		old_flags = prev;
+	} while (1);
+
+	refs = lru_get_refs_flags(old_flags);
 
 	lru_gen_update_size(lruvec, type, page, gen, -1);
 	if (lru_refs_is_active(refs))
