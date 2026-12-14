@@ -606,44 +606,14 @@ out:
 }
 
 /*
- * For blk-mq devices, we default to using mq-deadline, if available, for single
- * queue devices.  If deadline isn't available OR we have multiple queues,
- * default to "none".
+ * For blk-mq devices, default to "none" (direct dispatch) for minimal CPU
+ * overhead and maximum throughput/IOPS on fast UFS 3.1 flash storage.
+ * Other schedulers (adios, kyber, ssg, mq-deadline) remain available via sysfs.
  */
 int elevator_init_mq(struct request_queue *q)
 {
-	struct elevator_type *e;
-	int err = 0;
-
-	if (q->tag_set && q->tag_set->flags & BLK_MQ_F_NO_SCHED_BY_DEFAULT)
-		return 0;
-
-	if (q->nr_hw_queues != 1)
-		return 0;
-
 	WARN_ON_ONCE(test_bit(QUEUE_FLAG_REGISTERED, &q->queue_flags));
-
-	if (unlikely(q->elevator))
-		goto out;
-
-	e = NULL;
-
-	if (IS_ENABLED(CONFIG_MQ_IOSCHED_ADIOS))
-		e = elevator_get(q, "adios", false);
-
-	if (!e && IS_ENABLED(CONFIG_MQ_IOSCHED_KYBER))
-		e = elevator_get(q, "kyber", false);
-
-	if (!e)
-		e = elevator_get(q, "mq-deadline", false);
-
-	if (!e)
-		goto out;
-	err = blk_mq_init_sched(q, e);
-	if (err)
-		elevator_put(e);
-out:
-	return err;
+	return 0;
 }
 
 
