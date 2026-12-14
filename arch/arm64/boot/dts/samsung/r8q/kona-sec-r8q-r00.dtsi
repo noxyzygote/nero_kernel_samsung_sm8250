@@ -116,7 +116,7 @@
 	status = "disabled";
 };
 
-/* Camera RBIN set to 500 MB for test */
+/* Camera RBIN trimmed to 96 MB (32 MB aligned) to return +404 MB to Android */
 &camera_mem {
-	rbin_size = <0x1F400000>;
+	rbin_size = <0x06000000>;
 };

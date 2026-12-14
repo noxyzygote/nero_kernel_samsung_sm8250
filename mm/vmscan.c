@@ -182,7 +182,7 @@ struct scan_control {
  * swappy; under MGLRU with fast LZ4 ZRAM, 140 favors swapping cold anonymous
  * pages over evicting hot file-backed UI/game/app pages.
  */
-int vm_swappiness = 140;
+int vm_swappiness = 180;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
@@ -4299,7 +4299,7 @@ static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc
 }
 
 /* to protect the working set of the last N jiffies (default 1000ms) */
-static unsigned long lru_gen_min_ttl __read_mostly = HZ;
+static unsigned long lru_gen_min_ttl __read_mostly;
 
 static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {

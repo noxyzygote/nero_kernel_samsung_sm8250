@@ -335,10 +335,9 @@ int user_min_free_kbytes = 32768;
  */
 int watermark_boost_factor __read_mostly;
 #else
-/* Gently boost watermarks & wake kcompactd on fragmentation fallback */
-int watermark_boost_factor __read_mostly = 5000;
+int watermark_boost_factor __read_mostly;
 #endif
-int watermark_scale_factor = 30;
+int watermark_scale_factor = 10;
 
 /*
  * Extra memory for the system to try freeing. Used to temporarily
