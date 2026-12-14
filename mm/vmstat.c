@@ -1224,6 +1224,10 @@ const char * const vmstat_text[] = {
 
 	"pgfault",
 	"pgmajfault",
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+	"spf_attempt",
+	"spf_success",
+#endif
 	"pglazyfreed",
 
 	"pgrefill",

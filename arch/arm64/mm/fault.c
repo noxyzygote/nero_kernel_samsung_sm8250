@@ -515,6 +515,16 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 
 	perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS, 1, regs, addr);
 
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+	if (user_mode(regs)) {
+		fault = handle_speculative_fault(mm, addr, mm_flags, vm_flags);
+		if (!(fault & VM_FAULT_RETRY)) {
+			major |= fault & VM_FAULT_MAJOR;
+			goto done;
+		}
+	}
+#endif
+
 	/*
 	 * As per x86, we may deadlock here. However, since the kernel only
 	 * validly references user space from well defined areas of the code,
@@ -554,6 +564,10 @@ retry:
 		}
 	}
 	mmap_read_unlock(mm);
+
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+done:
+#endif
 
 	/*
 	 * Handle the "normal" (no error) case first.

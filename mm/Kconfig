@@ -1036,3 +1036,16 @@ config MEMFD_ASHMEM_SHIM
 config VMSTAT_INTERVAL
 	int "Default interval in seconds to update vmstat"
 	default 20
+
+config ARCH_SUPPORTS_SPECULATIVE_PAGE_FAULT
+	def_bool n
+
+config SPECULATIVE_PAGE_FAULT
+	bool "Speculative page faults"
+	default y
+	depends on ARCH_SUPPORTS_SPECULATIVE_PAGE_FAULT && SMP && HAVE_RCU_TABLE_FREE
+	help
+	  Try to handle user space page faults without holding the mmap_lock.
+	  Instead of blocking on mmap_lock when another thread modifies an
+	  unrelated VMA, look up the VMA under a lightweight read lock and
+	  validate its sequence counter after locking the PTE table.

@@ -1041,6 +1041,7 @@ int copy_page_range(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 	is_cow = is_cow_mapping(vma->vm_flags);
 
 	if (is_cow) {
+		vm_write_begin(vma);
 		mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, vma,
 					src_mm, addr, end);
 		mmu_notifier_invalidate_range_start(&range);
@@ -1060,8 +1061,10 @@ int copy_page_range(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		}
 	} while (dst_pgd++, src_pgd++, addr = next, addr != end);
 
-	if (is_cow)
+	if (is_cow) {
 		mmu_notifier_invalidate_range_end(&range);
+		vm_write_end(vma);
+	}
 	return ret;
 }
 
@@ -1367,8 +1370,11 @@ static void unmap_single_vma(struct mmu_gather *tlb,
 				__unmap_hugepage_range_final(tlb, vma, start, end, NULL);
 				i_mmap_unlock_write(vma->vm_file->f_mapping);
 			}
-		} else
+		} else {
+			vm_write_begin(vma);
 			unmap_page_range(tlb, vma, start, end, details);
+			vm_write_end(vma);
+		}
 	}
 }
 
@@ -2397,6 +2403,58 @@ static inline void wp_page_reuse(struct vm_fault *vmf)
  *   held to the old page, as well as updating the rmap.
  * - In any case, unlock the PTL and drop the reference we took to the old page.
  */
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+static bool pte_map_lock(struct vm_fault *vmf)
+{
+	unsigned long irqflags;
+	pmd_t pmdval;
+	bool ret = false;
+
+	if (!(vmf->flags & FAULT_FLAG_SPECULATIVE)) {
+		vmf->pte = pte_offset_map_lock(vmf->vma->vm_mm, vmf->pmd,
+					       vmf->address, &vmf->ptl);
+		return true;
+	}
+
+	/*
+	 * Disable IRQs while validating the VMA/PMD and acquiring ptl via
+	 * trylock so neither call_rcu_sched() (tlb_remove_table_rcu) nor
+	 * smp_call_function() (tlb_remove_table_one) can free the page tables
+	 * under us. Checking vma_has_changed() BEFORE dereferencing *vmf->pmd
+	 * prevents any UAF if the PMD page was freed while we slept.
+	 */
+	local_irq_save(irqflags);
+	if (vma_has_changed(vmf->orig_vma, vmf->sequence))
+		goto out;
+
+	pmdval = READ_ONCE(*vmf->pmd);
+	if (!pmd_same(pmdval, vmf->orig_pmd))
+		goto out;
+
+	vmf->ptl = pte_lockptr(vmf->vma->vm_mm, &pmdval);
+	if (!spin_trylock(vmf->ptl))
+		goto out;
+
+	if (unlikely(vma_has_changed(vmf->orig_vma, vmf->sequence))) {
+		spin_unlock(vmf->ptl);
+		goto out;
+	}
+
+	vmf->pte = pte_offset_map(&pmdval, vmf->address);
+	ret = true;
+out:
+	local_irq_restore(irqflags);
+	return ret;
+}
+#else
+static inline bool pte_map_lock(struct vm_fault *vmf)
+{
+	vmf->pte = pte_offset_map_lock(vmf->vma->vm_mm, vmf->pmd,
+				       vmf->address, &vmf->ptl);
+	return true;
+}
+#endif /* CONFIG_SPECULATIVE_PAGE_FAULT */
+
 static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -2408,7 +2466,8 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 	struct mem_cgroup *memcg;
 	struct mmu_notifier_range range;
 
-	if (unlikely(anon_vma_prepare(vma)))
+	if (!(vmf->flags & FAULT_FLAG_SPECULATIVE) &&
+	    unlikely(anon_vma_prepare(vma)))
 		goto oom;
 
 	if (is_zero_pfn(pte_pfn(vmf->orig_pte))) {
@@ -2449,7 +2508,14 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 	/*
 	 * Re-check the pte - we dropped the lock
 	 */
-	vmf->pte = pte_offset_map_lock(mm, vmf->pmd, vmf->address, &vmf->ptl);
+	if (!pte_map_lock(vmf)) {
+		mem_cgroup_cancel_charge(new_page, memcg, false);
+		put_page(new_page);
+		mmu_notifier_invalidate_range_end(&range);
+		if (old_page)
+			put_page(old_page);
+		return VM_FAULT_RETRY;
+	}
 	if (likely(pte_same(*vmf->pte, vmf->orig_pte))) {
 		if (old_page) {
 			if (!PageAnon(old_page)) {
@@ -2678,6 +2744,12 @@ static vm_fault_t do_wp_page(struct vm_fault *vmf)
 		if ((vmf->vma_flags & (VM_WRITE|VM_SHARED)) ==
 				     (VM_WRITE|VM_SHARED))
 			return wp_pfn_shared(vmf);
+
+		if ((vmf->flags & FAULT_FLAG_SPECULATIVE) &&
+		    !is_zero_pfn(pte_pfn(vmf->orig_pte))) {
+			pte_unmap_unlock(vmf->pte, vmf->ptl);
+			return VM_FAULT_RETRY;
+		}
 
 		pte_unmap_unlock(vmf->pte, vmf->ptl);
 		return wp_page_copy(vmf);
@@ -2912,11 +2984,16 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	int exclusive = 0;
 	vm_fault_t ret = 0;
 
-	if (!pte_unmap_same(vma->vm_mm, vmf->pmd, vmf->pte, vmf->orig_pte))
+	if (!(vmf->flags & FAULT_FLAG_SPECULATIVE) &&
+	    !pte_unmap_same(vma->vm_mm, vmf->pmd, vmf->pte, vmf->orig_pte))
 		goto out;
 
 	entry = pte_to_swp_entry(vmf->orig_pte);
 	if (unlikely(non_swap_entry(entry))) {
+		if (vmf->flags & FAULT_FLAG_SPECULATIVE) {
+			ret = VM_FAULT_RETRY;
+			goto out;
+		}
 		if (is_migration_entry(entry)) {
 			migration_entry_wait(vma->vm_mm, vmf->pmd,
 					     vmf->address);
@@ -2949,6 +3026,12 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	 * and can then take the readahead path instead of SWP_SYNCHRONOUS_IO.
 	 */
 	si = swp_swap_info(entry);
+	if ((vmf->flags & FAULT_FLAG_SPECULATIVE) &&
+	    unlikely(!si || !(si->flags & SWP_USED))) {
+		delayacct_clear_flag(DELAYACCT_PF_SWAPIN);
+		ret = VM_FAULT_RETRY;
+		goto out;
+	}
 	if (si->flags & SWP_SYNCHRONOUS_IO && __swap_count(si, entry) == 1)
 		skip_swapcache = true;
 
@@ -2967,12 +3050,22 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 				swap_readpage(page, true);
 			}
 		} else {
+			if (vmf->flags & FAULT_FLAG_SPECULATIVE) {
+				delayacct_clear_flag(DELAYACCT_PF_SWAPIN);
+				ret = VM_FAULT_RETRY;
+				goto out;
+			}
 			page = swapin_readahead(entry, GFP_HIGHUSER_MOVABLE,
 						vmf);
 			swapcache = page;
 		}
 
 		if (!page) {
+			if (vmf->flags & FAULT_FLAG_SPECULATIVE) {
+				delayacct_clear_flag(DELAYACCT_PF_SWAPIN);
+				ret = VM_FAULT_RETRY;
+				goto out;
+			}
 			/*
 			 * Back out if somebody else faulted in this pte
 			 * while we released the pte lock.
@@ -2999,7 +3092,10 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		goto out_release;
 	}
 
-	locked = lock_page_or_retry(page, vma->vm_mm, vmf->flags);
+	if (vmf->flags & FAULT_FLAG_SPECULATIVE)
+		locked = trylock_page(page);
+	else
+		locked = lock_page_or_retry(page, vma->vm_mm, vmf->flags);
 
 	delayacct_clear_flag(DELAYACCT_PF_SWAPIN);
 	if (!locked) {
@@ -3033,8 +3129,11 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	/*
 	 * Back out if somebody else already faulted in this pte.
 	 */
-	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, vmf->address,
-			&vmf->ptl);
+	if (!pte_map_lock(vmf)) {
+		mem_cgroup_cancel_charge(page, memcg, false);
+		ret = VM_FAULT_RETRY;
+		goto out_page;
+	}
 	if (unlikely(!pte_same(*vmf->pte, vmf->orig_pte)))
 		goto out_nomap;
 
@@ -3155,20 +3254,22 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	 *
 	 * Here we only have down_read(mmap_sem).
 	 */
-	if (pte_alloc(vma->vm_mm, vmf->pmd, vmf->address))
-		return VM_FAULT_OOM;
+	if (!(vmf->flags & FAULT_FLAG_SPECULATIVE)) {
+		if (pte_alloc(vma->vm_mm, vmf->pmd, vmf->address))
+			return VM_FAULT_OOM;
 
-	/* See the comment in pte_alloc_one_map() */
-	if (unlikely(pmd_trans_unstable(vmf->pmd)))
-		return 0;
+		/* See the comment in pte_alloc_one_map() */
+		if (unlikely(pmd_trans_unstable(vmf->pmd)))
+			return 0;
+	}
 
 	/* Use the zero-page for reads */
 	if (!(vmf->flags & FAULT_FLAG_WRITE) &&
 			!mm_forbids_zeropage(vma->vm_mm)) {
 		entry = pte_mkspecial(pfn_pte(my_zero_pfn(vmf->address),
 						vmf->vma_page_prot));
-		vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd,
-				vmf->address, &vmf->ptl);
+		if (!pte_map_lock(vmf))
+			return VM_FAULT_RETRY;
 		if (!pte_none(*vmf->pte))
 			goto unlock;
 		ret = check_stable_address_space(vma->vm_mm);
@@ -3183,7 +3284,8 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	}
 
 	/* Allocate our own private page. */
-	if (unlikely(anon_vma_prepare(vma)))
+	if (!(vmf->flags & FAULT_FLAG_SPECULATIVE) &&
+	    unlikely(anon_vma_prepare(vma)))
 		goto oom;
 	page = alloc_zeroed_user_highpage_movable(vma, vmf->address);
 	if (!page)
@@ -3205,8 +3307,11 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	if (vmf->vma_flags & VM_WRITE)
 		entry = pte_mkwrite(pte_mkdirty(entry));
 
-	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, vmf->address,
-			&vmf->ptl);
+	if (!pte_map_lock(vmf)) {
+		mem_cgroup_cancel_charge(page, memcg, false);
+		put_page(page);
+		return VM_FAULT_RETRY;
+	}
 	if (!pte_none(*vmf->pte))
 		goto release;
 
@@ -3321,6 +3426,12 @@ static int pmd_devmap_trans_unstable(pmd_t *pmd)
 static vm_fault_t pte_alloc_one_map(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
+
+	if (vmf->flags & FAULT_FLAG_SPECULATIVE) {
+		if (!pte_map_lock(vmf))
+			return VM_FAULT_RETRY;
+		return 0;
+	}
 
 	if (!pmd_none(*vmf->pmd))
 		goto map_pte;
@@ -3665,7 +3776,7 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
 	end_pgoff = min3(end_pgoff, vma_pages(vmf->vma) + vmf->vma->vm_pgoff - 1,
 			start_pgoff + nr_pages - 1);
 
-	if (pmd_none(*vmf->pmd)) {
+	if (!(vmf->flags & FAULT_FLAG_SPECULATIVE) && pmd_none(*vmf->pmd)) {
 		vmf->prealloc_pte = pte_alloc_one(vmf->vma->vm_mm,
 						  vmf->address);
 		if (!vmf->prealloc_pte)
@@ -4261,6 +4372,252 @@ vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address,
 	return ret;
 }
 EXPORT_SYMBOL_GPL(handle_mm_fault);
+
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+static struct vm_area_struct *find_vma_spf(struct mm_struct *mm,
+					   unsigned long addr)
+{
+	struct rb_node *rb_node = mm->mm_rb.rb_node;
+	struct vm_area_struct *vma = NULL;
+
+	while (rb_node) {
+		struct vm_area_struct *tmp;
+
+		tmp = rb_entry(rb_node, struct vm_area_struct, vm_rb);
+		if (tmp->vm_end > addr) {
+			vma = tmp;
+			if (tmp->vm_start <= addr)
+				break;
+			rb_node = rb_node->rb_left;
+		} else {
+			rb_node = rb_node->rb_right;
+		}
+	}
+	return vma;
+}
+
+vm_fault_t handle_speculative_fault(struct mm_struct *mm, unsigned long address,
+				    unsigned int flags, unsigned long vm_flags)
+{
+	struct vm_area_struct *vma, vma_snap;
+	struct file *vm_file = NULL;
+	struct vm_fault vmf;
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud, pudval;
+	pmd_t *pmd, pmdval;
+	pte_t *pte, orig_pte;
+	unsigned long irqflags;
+	int seq;
+	vm_fault_t ret = VM_FAULT_RETRY;
+
+	if (unlikely(!(flags & FAULT_FLAG_USER) || (flags & FAULT_FLAG_TRIED)))
+		return VM_FAULT_RETRY;
+
+	count_vm_event(SPF_ATTEMPT);
+
+	/* Look up and snapshot VMA under lightweight read lock */
+	read_lock(&mm->mm_rb_lock);
+	vma = find_vma_spf(mm, address);
+	if (!vma || address < vma->vm_start)
+		goto unlock_rb;
+
+	if (!(vma->vm_flags & vm_flags))
+		goto unlock_rb;
+
+	if (unlikely(vma->vm_flags & (VM_SPECIAL | VM_HUGETLB | VM_SHARED)))
+		goto unlock_rb;
+
+	if (unlikely(userfaultfd_armed(vma)))
+		goto unlock_rb;
+
+	/*
+	 * Eligible speculative fault types:
+	 *  - Private anonymous (anon zero-fill, CoW, synchronous ZRAM swap-in)
+	 *    once anon_vma is already attached.
+	 *  - Private file-backed read/exec pagecache hits via filemap_map_pages,
+	 *    or CoW on already-present private file PTEs if anon_vma is attached.
+	 */
+	if (vma_is_anonymous(vma)) {
+		if (!vma->anon_vma)
+			goto unlock_rb;
+	} else {
+		if (flags & FAULT_FLAG_WRITE) {
+			if (!vma->anon_vma)
+				goto unlock_rb;
+		} else if (!vma->vm_file ||
+			   vma->vm_ops->map_pages != filemap_map_pages) {
+			goto unlock_rb;
+		}
+	}
+
+	if (!vm_read_begin(vma, &seq))
+		goto unlock_rb;
+
+	/* Tear-free snapshot of VMA fields needed by fault handlers */
+	memset(&vma_snap, 0, sizeof(vma_snap));
+	vma_snap.vm_start = vma->vm_start;
+	vma_snap.vm_end = vma->vm_end;
+	vma_snap.vm_mm = mm;
+	vma_snap.vm_page_prot = vma->vm_page_prot;
+	vma_snap.vm_flags = vma->vm_flags;
+	vma_snap.anon_vma = vma->anon_vma;
+	vma_snap.vm_ops = vma->vm_ops;
+	vma_snap.vm_pgoff = vma->vm_pgoff;
+	vma_snap.vm_file = vma->vm_file;
+	vma_snap.vm_private_data = vma->vm_private_data;
+	vma_snap.vm_userfaultfd_ctx = vma->vm_userfaultfd_ctx;
+#ifdef CONFIG_NUMA
+	vma_snap.vm_policy = NULL;
+#endif
+
+	get_vma(vma);
+	if (vma_snap.vm_file)
+		vm_file = get_file(vma_snap.vm_file);
+	read_unlock(&mm->mm_rb_lock);
+
+	if (!arch_vma_access_permitted(&vma_snap, flags & FAULT_FLAG_WRITE,
+				       flags & FAULT_FLAG_INSTRUCTION,
+				       flags & FAULT_FLAG_REMOTE))
+		goto out_put;
+
+	/*
+	 * Walk existing page tables with IRQs disabled to prevent
+	 * tlb_remove_table_rcu() / tlb_remove_table_one() from freeing
+	 * intermediate tables while walking. Bail out if any table is missing
+	 * so concurrent unmap/zap/mprotect always serializes on ptl.
+	 */
+	local_irq_save(irqflags);
+	if (vma_has_changed(vma, seq)) {
+		local_irq_restore(irqflags);
+		goto out_put;
+	}
+
+	pgd = pgd_offset(mm, address);
+	if (pgd_none(*pgd)) {
+		local_irq_restore(irqflags);
+		goto out_put;
+	}
+	p4d = p4d_offset(pgd, address);
+	if (p4d_none(*p4d)) {
+		local_irq_restore(irqflags);
+		goto out_put;
+	}
+	pud = pud_offset(p4d, address);
+	pudval = READ_ONCE(*pud);
+	if (pud_none(pudval) || pud_bad(pudval) ||
+	    pud_trans_huge(pudval) || pud_devmap(pudval)) {
+		local_irq_restore(irqflags);
+		goto out_put;
+	}
+	pmd = pmd_offset(&pudval, address);
+	pmdval = READ_ONCE(*pmd);
+	if (pmd_none(pmdval) || pmd_bad(pmdval) || is_swap_pmd(pmdval) ||
+	    pmd_trans_huge(pmdval) || pmd_devmap(pmdval)) {
+		local_irq_restore(irqflags);
+		goto out_put;
+	}
+	pte = pte_offset_map(&pmdval, address);
+	orig_pte = READ_ONCE(*pte);
+	pte_unmap(pte);
+	local_irq_restore(irqflags);
+
+	vmf = (struct vm_fault) {
+		.vma = &vma_snap,
+		.address = address & PAGE_MASK,
+		.flags = (flags & ~FAULT_FLAG_ALLOW_RETRY) | FAULT_FLAG_SPECULATIVE,
+		.pgoff = linear_page_index(&vma_snap, address),
+		.gfp_mask = __get_fault_gfp_mask(&vma_snap),
+		.vma_flags = vma_snap.vm_flags,
+		.vma_page_prot = vma_snap.vm_page_prot,
+		.pmd = pmd,
+		.orig_pmd = pmdval,
+		.orig_pte = orig_pte,
+		.orig_vma = vma,
+		.sequence = seq,
+	};
+
+	__set_current_state(TASK_RUNNING);
+	check_sync_rss_stat(current);
+	mem_cgroup_enter_user_fault();
+	lru_gen_enter_fault(&vma_snap);
+
+	if (pte_none(orig_pte)) {
+		if (vma_is_anonymous(&vma_snap)) {
+			ret = do_anonymous_page(&vmf);
+		} else if (!(flags & FAULT_FLAG_WRITE) &&
+			   vma_snap.vm_ops->map_pages == filemap_map_pages &&
+			   (READ_ONCE(fault_around_bytes) >> PAGE_SHIFT) > 1) {
+			ret = do_fault_around(&vmf);
+			if (ret == VM_FAULT_NOPAGE)
+				ret = 0;
+			else
+				ret = VM_FAULT_RETRY;
+		} else {
+			ret = VM_FAULT_RETRY;
+		}
+	} else if (!pte_present(orig_pte)) {
+		if (vma_snap.anon_vma)
+			ret = do_swap_page(&vmf);
+		else
+			ret = VM_FAULT_RETRY;
+	} else if (pte_protnone(orig_pte)) {
+		ret = VM_FAULT_RETRY;
+	} else {
+		pte_t entry = orig_pte;
+
+		if (!pte_map_lock(&vmf)) {
+			ret = VM_FAULT_RETRY;
+		} else if (unlikely(!pte_same(*vmf.pte, entry))) {
+			pte_unmap_unlock(vmf.pte, vmf.ptl);
+			ret = 0;
+		} else if ((vmf.flags & FAULT_FLAG_WRITE) && !pte_write(entry)) {
+			if (!vma_snap.anon_vma) {
+				pte_unmap_unlock(vmf.pte, vmf.ptl);
+				ret = VM_FAULT_RETRY;
+			} else {
+				ret = do_wp_page(&vmf);
+			}
+		} else {
+			if (vmf.flags & FAULT_FLAG_WRITE)
+				entry = pte_mkdirty(entry);
+			entry = pte_mkyoung(entry);
+			if (ptep_set_access_flags(&vma_snap, vmf.address,
+						  vmf.pte, entry,
+						  vmf.flags & FAULT_FLAG_WRITE)) {
+				update_mmu_cache(&vma_snap, vmf.address,
+						 vmf.pte);
+			} else if (vmf.flags & FAULT_FLAG_WRITE) {
+				flush_tlb_fix_spurious_fault(&vma_snap,
+							     vmf.address);
+			}
+			pte_unmap_unlock(vmf.pte, vmf.ptl);
+			ret = 0;
+		}
+	}
+
+	lru_gen_exit_fault();
+	mem_cgroup_exit_user_fault();
+	if (task_in_memcg_oom(current) && !(ret & VM_FAULT_OOM))
+		mem_cgroup_oom_synchronize(false);
+
+	if (!(ret & VM_FAULT_RETRY)) {
+		count_vm_event(SPF_SUCCESS);
+		count_vm_event(PGFAULT);
+		count_memcg_event_mm(mm, PGFAULT);
+	}
+
+out_put:
+	if (vm_file)
+		fput(vm_file);
+	put_vma(vma);
+	return ret;
+
+unlock_rb:
+	read_unlock(&mm->mm_rb_lock);
+	return VM_FAULT_RETRY;
+}
+#endif /* CONFIG_SPECULATIVE_PAGE_FAULT */
 
 #ifndef __PAGETABLE_P4D_FOLDED
 /*

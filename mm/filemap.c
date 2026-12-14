@@ -2942,8 +2942,18 @@ void filemap_map_pages(struct vm_fault *vmf,
 				vmf->flags |= FAULT_FLAG_PREFAULT_OLD;
 		}
 
-		if (alloc_set_pte(vmf, NULL, page))
-			goto unlock;
+		{
+			vm_fault_t ret = alloc_set_pte(vmf, NULL, page);
+
+			if (ret) {
+				if (ret == VM_FAULT_RETRY) {
+					unlock_page(page);
+					put_page(page);
+					break;
+				}
+				goto unlock;
+			}
+		}
 		unlock_page(page);
 		goto next;
 unlock:

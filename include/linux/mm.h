@@ -376,6 +376,7 @@ extern pgprot_t protection_map[16];
 #define FAULT_FLAG_INSTRUCTION  		0x100
 #define FAULT_FLAG_INTERRUPTIBLE		0x200
 #define FAULT_FLAG_PREFAULT_OLD			0x400
+#define FAULT_FLAG_SPECULATIVE			0x800
 
 /*
  * The default fault flags that should be used by most of the
@@ -467,6 +468,11 @@ struct vm_fault {
 	 */
 	unsigned long vma_flags;
 	pgprot_t vma_page_prot;
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+	struct vm_area_struct *orig_vma;
+	int sequence;
+	pmd_t orig_pmd;
+#endif
 };
 
 /* page entry size for vm->huge_fault() */
@@ -556,7 +562,72 @@ static inline void vma_init(struct vm_area_struct *vma, struct mm_struct *mm)
 	vma->vm_mm = mm;
 	vma->vm_ops = &dummy_vm_ops;
 	INIT_LIST_HEAD(&vma->anon_vma_chain);
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+	atomic_set(&vma->vm_ref_count, 1);
+	atomic_set(&vma->vm_writers, 0);
+	atomic_set(&vma->vm_seq, 0);
+#endif
 }
+
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+extern void __vm_area_free(struct vm_area_struct *vma);
+
+static inline void get_vma(struct vm_area_struct *vma)
+{
+	atomic_inc(&vma->vm_ref_count);
+}
+
+static inline void put_vma(struct vm_area_struct *vma)
+{
+	if (atomic_dec_and_test(&vma->vm_ref_count))
+		__vm_area_free(vma);
+}
+
+static inline void vm_write_begin(struct vm_area_struct *vma)
+{
+	atomic_inc(&vma->vm_writers);
+	smp_mb__after_atomic();
+	atomic_inc(&vma->vm_seq);
+	smp_mb__after_atomic();
+}
+
+static inline void vm_write_end(struct vm_area_struct *vma)
+{
+	smp_mb__before_atomic();
+	atomic_inc(&vma->vm_seq);
+	smp_mb__before_atomic();
+	atomic_dec(&vma->vm_writers);
+}
+
+static inline bool vm_read_begin(struct vm_area_struct *vma, int *seq)
+{
+	if (unlikely(atomic_read(&vma->vm_writers)))
+		return false;
+	smp_rmb();
+	*seq = atomic_read(&vma->vm_seq);
+	smp_rmb();
+	if (unlikely(atomic_read(&vma->vm_writers)))
+		return false;
+	return true;
+}
+
+static inline bool vma_has_changed(struct vm_area_struct *vma, int seq)
+{
+	smp_rmb();
+	if (unlikely(atomic_read(&vma->vm_writers)))
+		return true;
+	smp_rmb();
+	return unlikely(atomic_read(&vma->vm_seq) != seq);
+}
+
+extern vm_fault_t handle_speculative_fault(struct mm_struct *mm,
+					   unsigned long address,
+					   unsigned int flags,
+					   unsigned long vm_flags);
+#else
+static inline void vm_write_begin(struct vm_area_struct *vma) { }
+static inline void vm_write_end(struct vm_area_struct *vma) { }
+#endif /* CONFIG_SPECULATIVE_PAGE_FAULT */
 
 static inline void vma_set_anonymous(struct vm_area_struct *vma)
 {
