@@ -1500,6 +1500,76 @@ bool uclamp_boosted(struct task_struct *p)
 	return uclamp_eff_value(p, UCLAMP_MIN) > 0;
 }
 
+unsigned int sched_get_uclamp_eff_min(struct task_struct *p)
+{
+	unsigned int val;
+
+	if (!static_branch_likely(&sched_uclamp_used))
+		return 0;
+
+	rcu_read_lock();
+	val = (unsigned int)uclamp_eff_value(p, UCLAMP_MIN);
+	rcu_read_unlock();
+
+	return val;
+}
+EXPORT_SYMBOL_GPL(sched_get_uclamp_eff_min);
+
+void sched_get_uclamp_req_min(struct task_struct *p, unsigned int *value,
+			      bool *user_defined)
+{
+	struct uclamp_se uc_req = READ_ONCE(p->uclamp_req[UCLAMP_MIN]);
+
+	*value = uc_req.value;
+	*user_defined = uc_req.user_defined;
+}
+EXPORT_SYMBOL_GPL(sched_get_uclamp_req_min);
+
+void sched_set_uclamp_min_nocheck(struct task_struct *p, unsigned int value,
+				  bool user_defined)
+{
+	struct uclamp_se *uc_se = &p->uclamp_req[UCLAMP_MIN];
+	unsigned int clamped;
+	struct rq_flags rf;
+	struct rq *rq;
+	bool active;
+
+	if (!static_branch_likely(&sched_uclamp_used))
+		return;
+
+	rq = task_rq_lock(p, &rf);
+
+	if (user_defined) {
+		clamped = min_t(unsigned int, value, SCHED_CAPACITY_SCALE);
+	} else if (unlikely(rt_task(p))) {
+		clamped = sysctl_sched_uclamp_util_min_rt_default;
+	} else {
+		clamped = uclamp_none(UCLAMP_MIN);
+	}
+
+	if (uc_se->value == clamped && uc_se->user_defined == user_defined)
+		goto unlock;
+
+	active = p->uclamp[UCLAMP_MIN].active;
+	if (active)
+		uclamp_rq_dec_id(rq, p, UCLAMP_MIN);
+
+	uclamp_se_set(uc_se, clamped, user_defined);
+
+	if (active) {
+		uclamp_rq_inc_id(rq, p, UCLAMP_MIN);
+		if (task_current(rq, p)) {
+			update_rq_clock(rq);
+			cpufreq_update_util(rq, 0);
+		}
+	}
+
+unlock:
+	task_rq_unlock(rq, p, &rf);
+}
+EXPORT_SYMBOL_GPL(sched_set_uclamp_min_nocheck);
+
+
 bool uclamp_latency_sensitive(struct task_struct *p)
 {
 #ifdef CONFIG_UCLAMP_TASK_GROUP

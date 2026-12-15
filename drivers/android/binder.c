@@ -634,8 +634,13 @@ static void binder_do_set_priority(struct binder_thread *thread,
 	int priority; /* user-space prio value */
 	bool has_cap_nice;
 	unsigned int policy = desired->sched_policy;
+	unsigned int cur_uclamp_min;
+	bool cur_uclamp_user_def;
 
-	if (task->policy == policy && task->normal_prio == desired->prio) {
+	sched_get_uclamp_req_min(task, &cur_uclamp_min, &cur_uclamp_user_def);
+	if (task->policy == policy && task->normal_prio == desired->prio &&
+	    cur_uclamp_min == desired->uclamp_min &&
+	    cur_uclamp_user_def == desired->uclamp_user_defined) {
 		spin_lock(&thread->prio_lock);
 		if (thread->prio_state == BINDER_PRIO_PENDING)
 			thread->prio_state = BINDER_PRIO_SET;
@@ -702,6 +707,9 @@ static void binder_do_set_priority(struct binder_thread *thread,
 	if (is_fair_policy(policy))
 		set_user_nice(task, priority);
 
+	sched_set_uclamp_min_nocheck(task, desired->uclamp_min,
+				     desired->uclamp_user_defined);
+
 	thread->prio_state = BINDER_PRIO_SET;
 	spin_unlock(&thread->prio_lock);
 }
@@ -727,6 +735,8 @@ static void binder_transaction_priority(struct binder_thread *thread,
 	const struct binder_priority node_prio = {
 		.sched_policy = node->sched_policy,
 		.prio = node->min_priority,
+		.uclamp_min = 0,
+		.uclamp_user_defined = false,
 	};
 
 	if (t->set_priority_called)
@@ -735,13 +745,18 @@ static void binder_transaction_priority(struct binder_thread *thread,
 
 	if (!binder_sender_is_latency_critical() &&
 	    !node->inherit_rt && is_rt_policy(desired.sched_policy)) {
-                desired.prio = NICE_TO_PRIO(-10);
+		desired.prio = NICE_TO_PRIO(-10);
 		desired.sched_policy = SCHED_NORMAL;
+		desired.uclamp_min = 0;
+		desired.uclamp_user_defined = false;
 	}
 
 	if (node_prio.prio < desired.prio ||
 	    (node_prio.prio == desired.prio &&
 	     node_prio.sched_policy == SCHED_FIFO)) {
+		unsigned int inherited_uclamp = desired.uclamp_min;
+		bool inherited_user_def = desired.uclamp_user_defined;
+
 		/*
 		 * In case the minimum priority on the node is
 		 * higher (lower value), use that priority. If
@@ -750,6 +765,10 @@ static void binder_transaction_priority(struct binder_thread *thread,
 		 * run unbounded, unlike SCHED_RR.
 		 */
 		desired = node_prio;
+		if (inherited_user_def) {
+			desired.uclamp_min = inherited_uclamp;
+			desired.uclamp_user_defined = true;
+		}
 	}
 
 	spin_lock(&thread->prio_lock);
@@ -768,8 +787,18 @@ static void binder_transaction_priority(struct binder_thread *thread,
 	} else {
 		t->saved_priority.sched_policy = task->policy;
 		t->saved_priority.prio = task->normal_prio;
+		sched_get_uclamp_req_min(task, &t->saved_priority.uclamp_min,
+					 &t->saved_priority.uclamp_user_defined);
 	}
 	spin_unlock(&thread->prio_lock);
+
+	/* Never lower a server thread's own uclamp.min floor during a transaction */
+	if (t->saved_priority.uclamp_user_defined &&
+	    (!desired.uclamp_user_defined ||
+	     desired.uclamp_min < t->saved_priority.uclamp_min)) {
+		desired.uclamp_min = t->saved_priority.uclamp_min;
+		desired.uclamp_user_defined = true;
+	}
 
 	if (binder_sender_is_latency_critical())
 		binder_do_set_priority(thread, &desired, false);
@@ -2932,6 +2961,8 @@ static void binder_transaction(struct binder_proc *proc,
 		/* Inherit supported policies for synchronous transactions */
 		t->priority.sched_policy = current->policy;
 		t->priority.prio = current->normal_prio;
+		t->priority.uclamp_min = sched_get_uclamp_eff_min(current);
+		t->priority.uclamp_user_defined = t->priority.uclamp_min > 0;
 	} else {
 		/* Otherwise, fall back to the default priority */
 		t->priority = target_proc->default_priority;
@@ -5385,6 +5416,8 @@ static int binder_open(struct inode *nodp, struct file *filp)
 		proc->default_priority.sched_policy = SCHED_NORMAL;
 		proc->default_priority.prio = NICE_TO_PRIO(0);
 	}
+	sched_get_uclamp_req_min(current, &proc->default_priority.uclamp_min,
+				 &proc->default_priority.uclamp_user_defined);
 	/* binderfs stashes devices in i_private */
 	if (is_binderfs_device(nodp)) {
 		binder_dev = nodp->i_private;
