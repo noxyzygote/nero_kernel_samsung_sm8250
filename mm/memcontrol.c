@@ -5676,6 +5676,63 @@ static ssize_t memory_high_write(struct kernfs_open_file *of,
 	return nbytes;
 }
 
+static ssize_t memory_reclaim(struct kernfs_open_file *of, char *buf,
+			      size_t nbytes, loff_t off)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+	unsigned int nr_retries = MEM_CGROUP_RECLAIM_RETRIES;
+	unsigned long nr_to_reclaim, nr_reclaimed = 0;
+	bool may_swap = true;
+	char *tok;
+	int err;
+
+	buf = strstrip(buf);
+	tok = strsep(&buf, " \t");
+	if (!tok || !*tok)
+		return -EINVAL;
+
+	err = page_counter_memparse(tok, "", &nr_to_reclaim);
+	if (err)
+		return err;
+
+	while (buf && *buf) {
+		buf = skip_spaces(buf);
+		tok = strsep(&buf, " \t");
+		if (!tok || !*tok)
+			break;
+		if (!strncmp(tok, "swappiness=", 11)) {
+			unsigned int swappiness;
+
+			if (kstrtouint(tok + 11, 10, &swappiness) ||
+			    swappiness > 200)
+				return -EINVAL;
+			may_swap = swappiness > 0;
+		} else {
+			return -EINVAL;
+		}
+	}
+
+	while (nr_reclaimed < nr_to_reclaim) {
+		unsigned long reclaimed;
+
+		if (signal_pending(current))
+			return -EINTR;
+
+		reclaimed = try_to_free_mem_cgroup_pages(memcg,
+				min_t(unsigned long,
+				      nr_to_reclaim - nr_reclaimed,
+				      SWAP_CLUSTER_MAX),
+				GFP_KERNEL, may_swap);
+
+		if (!reclaimed && !nr_retries--)
+			return -EAGAIN;
+
+		nr_reclaimed += reclaimed;
+	}
+
+	return nbytes;
+}
+
 static int memory_max_show(struct seq_file *m, void *v)
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_css(seq_css(m));
@@ -5910,6 +5967,11 @@ static struct cftype memory_files[] = {
 		.flags = CFTYPE_NOT_ON_ROOT | CFTYPE_NS_DELEGATABLE,
 		.seq_show = memory_oom_group_show,
 		.write = memory_oom_group_write,
+	},
+	{
+		.name = "reclaim",
+		.flags = CFTYPE_NS_DELEGATABLE,
+		.write = memory_reclaim,
 	},
 	{ }	/* terminate */
 };
