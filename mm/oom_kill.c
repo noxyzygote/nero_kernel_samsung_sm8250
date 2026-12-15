@@ -44,6 +44,9 @@
 #include <linux/memory_hotplug.h>
 #include <linux/show_mem_notifier.h>
 #include <linux/cred.h>
+#include <linux/file.h>
+#include <linux/pid.h>
+#include <linux/syscalls.h>
 
 #include <asm/tlb.h>
 #include "internal.h"
@@ -551,7 +554,9 @@ bool __oom_reap_task_mm(struct mm_struct *mm)
 				ret = false;
 				continue;
 			}
+			vm_write_begin(vma);
 			unmap_page_range(&tlb, vma, range.start, range.end, NULL);
+			vm_write_end(vma);
 			mmu_notifier_invalidate_range_end(&range);
 			tlb_finish_mmu(&tlb, range.start, range.end);
 		}
@@ -1204,3 +1209,92 @@ void pagefault_out_of_memory(void)
 	if (__ratelimit(&pfoom_rs))
 		pr_warn("Huh VM_FAULT_OOM leaked out to the #PF handler. Retrying PF\n");
 }
+
+#ifdef CONFIG_MMU
+/*
+ * process_mrelease - reap memory of a dying process specified by a pidfd.
+ * Backported from Linux 5.15 for Android lmkd fast memory reclamation.
+ */
+SYSCALL_DEFINE2(process_mrelease, int, pidfd, unsigned int, flags)
+{
+	struct mm_struct *mm = NULL;
+	struct task_struct *task;
+	struct task_struct *p;
+	struct pid *pid;
+	struct fd f;
+	long ret = 0;
+
+	if (flags)
+		return -EINVAL;
+
+	f = fdget(pidfd);
+	if (!f.file)
+		return -EBADF;
+
+	pid = pidfd_pid(f.file);
+	if (IS_ERR(pid)) {
+		ret = -EINVAL;
+		goto put_file;
+	}
+
+	task = get_pid_task(pid, PIDTYPE_PID);
+	if (!task) {
+		ret = -ESRCH;
+		goto put_file;
+	}
+
+	/*
+	 * Make sure to choose a thread which still has a reference to mm
+	 * during the group exit.
+	 */
+	p = find_lock_task_mm(task);
+	if (!p) {
+		ret = -ESRCH;
+		goto put_task;
+	}
+
+	mm = p->mm;
+	mmgrab(mm);
+
+	/*
+	 * If the work has been done already, just return with success.
+	 */
+	if (test_bit(MMF_OOM_SKIP, &mm->flags)) {
+		task_unlock(p);
+		goto drop_mm;
+	}
+
+	/*
+	 * Check if the task is dying and will release its mm (not shared
+	 * with a live process such as vfork).
+	 */
+	if (!task_will_free_mem(p)) {
+		ret = -EINVAL;
+		task_unlock(p);
+		goto drop_mm;
+	}
+	task_unlock(p);
+
+	if (mmap_read_lock_killable(mm)) {
+		ret = -EINTR;
+		goto drop_mm;
+	}
+	/*
+	 * Recheck MMF_OOM_SKIP under mmap_read_lock to serialize against
+	 * exit_mmap() tearing down the VMAs.
+	 */
+	if (!test_bit(MMF_OOM_SKIP, &mm->flags)) {
+		if (!__oom_reap_task_mm(mm))
+			ret = -EAGAIN;
+	}
+	mmap_read_unlock(mm);
+
+drop_mm:
+	mmdrop(mm);
+put_task:
+	put_task_struct(task);
+put_file:
+	fdput(f);
+	return ret;
+}
+#endif /* CONFIG_MMU */

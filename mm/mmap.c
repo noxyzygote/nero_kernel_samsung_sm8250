@@ -3186,9 +3186,14 @@ void exit_mmap(struct mm_struct *mm)
 		 * reliably test it.
 		 */
 		(void)__oom_reap_task_mm(mm);
-
-		set_bit(MMF_OOM_SKIP, &mm->flags);
 	}
+
+	/*
+	 * Always set MMF_OOM_SKIP before acquiring mmap_write_lock so
+	 * concurrent process_mrelease() / oom_reaper callers synchronize
+	 * cleanly against exit_mmap() tearing down the VMAs.
+	 */
+	set_bit(MMF_OOM_SKIP, &mm->flags);
 
 	mmap_write_lock(mm);
 	if (mm->locked_vm)
