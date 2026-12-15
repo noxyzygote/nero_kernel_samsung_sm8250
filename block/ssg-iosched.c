@@ -41,31 +41,35 @@ extern void blk_sec_stats_account_io_done(
 
 #define MAX_ASYNC_WRITE_RQS	8
 
-static const int read_expire = HZ / 2;		/* max time before a read is submitted. */
-static const int write_expire = 5 * HZ;		/* ditto for writes, these limits are SOFT! */
-static const int max_write_starvation = 2;	/* max times reads can starve a write */
-static const int congestion_threshold = 90;	/* percentage of congestion threshold */
-static const int max_tgroup_io_ratio = 50;	/* maximum service ratio for each thread group */
+static const int read_expire_ms = 80;		/* interactive read deadline (ms) */
+static const int sync_write_expire_ms = 250;	/* sync/meta write deadline (ms) */
+static const int write_expire_ms = 2500;	/* async writeback deadline (ms) */
+static const int max_write_starvation = 8;	/* reads before forcing a sync write */
+static const int congestion_threshold = 75;	/* percentage of congestion threshold */
+static const int max_tgroup_io_ratio = 40;	/* maximum service ratio per thread group */
 static const int max_async_write_ratio = 25;	/* maximum service ratio for async write */
 
 struct ssg_request_info {
 	pid_t tgid;
+#if IS_ENABLED(CONFIG_MQ_IOSCHED_SSG_CGROUP)
+	struct blkcg_gq *blkg;
+#endif
+#if IS_ENABLED(CONFIG_BLK_SEC_STATS)
 	char tg_name[TASK_COMM_LEN];
 	u64 tg_start_time;
-
-	struct blkcg_gq *blkg;
-
 	unsigned int data_size;
+#endif
 };
 
 struct ssg_data {
 	struct request_queue *queue;
 
 	/*
-	 * requests are present on both sort_list and fifo_list
+	 * requests are present on both sort_list and fifo_list/sync_write_list
 	 */
 	struct rb_root sort_list[2];
 	struct list_head fifo_list[2];
+	struct list_head sync_write_list;
 
 	/*
 	 * next in sort order. read, write or both are NULL
@@ -77,6 +81,7 @@ struct ssg_data {
 	 * settings that change how the i/o scheduler behaves
 	 */
 	int fifo_expire[2];
+	int sync_write_expire;
 	int max_write_starvation;
 	int front_merges;
 
@@ -95,6 +100,7 @@ struct ssg_data {
 	 * I/O context information for each request
 	 */
 	struct ssg_request_info *rq_info;
+	unsigned int rq_info_depth;
 
 	spinlock_t lock;
 	spinlock_t zone_lock;
@@ -139,16 +145,11 @@ static inline void ssg_del_rq_rb(struct ssg_data *ssg, struct request *rq)
 static inline struct ssg_request_info *ssg_rq_info(struct ssg_data *ssg,
 		struct request *rq)
 {
-	if (unlikely(!ssg->rq_info))
+	if (unlikely(!ssg->rq_info || !rq))
 		return NULL;
 
-	if (unlikely(!rq))
-		return NULL;
-
-	if (unlikely(rq->internal_tag < 0))
-		return NULL;
-
-	if (unlikely(rq->internal_tag >= rq->q->nr_requests))
+	if (unlikely(rq->internal_tag < 0 ||
+		     (unsigned int)rq->internal_tag >= ssg->rq_info_depth))
 		return NULL;
 
 	return &ssg->rq_info[rq->internal_tag];
@@ -226,39 +227,35 @@ static void ssg_move_request(struct ssg_data *ssg, struct request *rq)
 	ssg_remove_request(rq->q, rq);
 }
 
-/*
- * ssg_check_fifo returns 0 if there are no expired requests on the fifo,
- * 1 otherwise. Requires !list_empty(&ssg->fifo_list[data_dir])
- */
-static inline int ssg_check_fifo(struct ssg_data *ssg, int ddir)
+static inline int ssg_check_list_fifo(struct list_head *fifo_list)
 {
-	struct request *rq = rq_entry_fifo(ssg->fifo_list[ddir].next);
+	struct request *rq;
 
-	/*
-	 * rq is expired!
-	 */
+	if (list_empty(fifo_list))
+		return 0;
+
+	rq = rq_entry_fifo(fifo_list->next);
 	if (time_after_eq(jiffies, (unsigned long)rq->fifo_time))
 		return 1;
 
 	return 0;
 }
 
-/*
- * For the specified data direction, return the next request to
- * dispatch using arrival ordered lists.
- */
-static struct request *ssg_fifo_request(struct ssg_data *ssg, int data_dir)
+static inline int ssg_check_fifo(struct ssg_data *ssg, int ddir)
+{
+	return ssg_check_list_fifo(&ssg->fifo_list[ddir]);
+}
+
+static struct request *ssg_fifo_request_from_list(struct ssg_data *ssg,
+		struct list_head *list, int data_dir)
 {
 	struct request *rq;
 	unsigned long flags;
 
-	if (WARN_ON_ONCE(data_dir != READ && data_dir != WRITE))
+	if (list_empty(list))
 		return NULL;
 
-	if (list_empty(&ssg->fifo_list[data_dir]))
-		return NULL;
-
-	rq = rq_entry_fifo(ssg->fifo_list[data_dir].next);
+	rq = rq_entry_fifo(list->next);
 	if (data_dir == READ || !blk_queue_is_zoned(rq->q))
 		return rq;
 
@@ -267,7 +264,7 @@ static struct request *ssg_fifo_request(struct ssg_data *ssg, int data_dir)
 	 * an unlocked target zone.
 	 */
 	spin_lock_irqsave(&ssg->zone_lock, flags);
-	list_for_each_entry(rq, &ssg->fifo_list[WRITE], queuelist) {
+	list_for_each_entry(rq, list, queuelist) {
 		if (blk_req_can_dispatch_to_zone(rq))
 			goto out;
 	}
@@ -276,6 +273,26 @@ out:
 	spin_unlock_irqrestore(&ssg->zone_lock, flags);
 
 	return rq;
+}
+
+/*
+ * For the specified data direction, return the next request to
+ * dispatch using arrival ordered lists.
+ */
+static struct request *ssg_fifo_request(struct ssg_data *ssg, int data_dir)
+{
+	if (WARN_ON_ONCE(data_dir != READ && data_dir != WRITE))
+		return NULL;
+
+	if (data_dir == WRITE && !list_empty(&ssg->sync_write_list)) {
+		struct request *rq = ssg_fifo_request_from_list(ssg,
+				&ssg->sync_write_list, WRITE);
+		if (rq)
+			return rq;
+	}
+
+	return ssg_fifo_request_from_list(ssg, &ssg->fifo_list[data_dir],
+			data_dir);
 }
 
 /*
@@ -319,7 +336,7 @@ static struct request *ssg_next_request(struct ssg_data *ssg, int data_dir)
 static struct request *__ssg_dispatch_request(struct ssg_data *ssg)
 {
 	struct request *rq, *next_rq;
-	bool reads, writes;
+	bool reads, sync_writes, async_writes, writes;
 	int data_dir;
 
 	if (!list_empty(&ssg->dispatch)) {
@@ -329,35 +346,51 @@ static struct request *__ssg_dispatch_request(struct ssg_data *ssg)
 	}
 
 	reads = !list_empty(&ssg->fifo_list[READ]);
-	writes = !list_empty(&ssg->fifo_list[WRITE]);
+	sync_writes = !list_empty(&ssg->sync_write_list);
+	async_writes = !list_empty(&ssg->fifo_list[WRITE]);
+	writes = sync_writes || async_writes;
 
 	/*
 	 * select the appropriate data direction (read / write)
 	 */
-
 	if (reads) {
 		BUG_ON(RB_EMPTY_ROOT(&ssg->sort_list[READ]));
 
-		if (ssg_fifo_request(ssg, WRITE) &&
-		    (ssg->starved_writes++ >= ssg->max_write_starvation))
-			goto dispatch_writes;
+		if (writes) {
+			unsigned int limit = sync_writes ?
+				(unsigned int)ssg->max_write_starvation :
+				(unsigned int)ssg->max_write_starvation * 2;
+			bool write_expired =
+				(sync_writes && ssg_check_list_fifo(&ssg->sync_write_list)) ||
+				(async_writes && ssg_check_fifo(ssg, WRITE));
+
+			if ((write_expired || ssg->starved_writes >= limit) &&
+			    ssg_fifo_request(ssg, WRITE))
+				goto dispatch_writes;
+
+			ssg->starved_writes++;
+		}
 
 		data_dir = READ;
-
 		goto dispatch_find_request;
 	}
 
 	/*
 	 * there are either no reads or writes have been starved
 	 */
-
 	if (writes) {
 dispatch_writes:
 		BUG_ON(RB_EMPTY_ROOT(&ssg->sort_list[WRITE]));
 
 		ssg->starved_writes = 0;
-
 		data_dir = WRITE;
+
+		if (sync_writes) {
+			rq = ssg_fifo_request_from_list(ssg,
+					&ssg->sync_write_list, WRITE);
+			if (rq)
+				goto dispatch_rq;
+		}
 
 		goto dispatch_find_request;
 	}
@@ -365,68 +398,46 @@ dispatch_writes:
 	return NULL;
 
 dispatch_find_request:
-	/*
-	 * we are not running a batch, find best request for selected data_dir
-	 */
 	next_rq = ssg_next_request(ssg, data_dir);
 	if (ssg_check_fifo(ssg, data_dir) || !next_rq) {
-		/*
-		 * A deadline has expired, the last request was in the other
-		 * direction, or we have run out of higher-sectored requests.
-		 * Start again from the request with the earliest expiry time.
-		 */
 		rq = ssg_fifo_request(ssg, data_dir);
 	} else {
-		/*
-		 * The last req was the same dir and we have a next request in
-		 * sort order. No expired requests so continue on from here.
-		 */
 		rq = next_rq;
 	}
 
-	/*
-	 * For a zoned block device, if we only have writes queued and none of
-	 * them can be dispatched, rq will be NULL.
-	 */
 	if (!rq)
 		return NULL;
 
-	/*
-	 * rq is the selected appropriate request.
-	 */
+dispatch_rq:
 	ssg_move_request(ssg, rq);
 done:
-	/*
-	 * If the request needs its target zone locked, do it.
-	 */
 	blk_req_zone_write_lock(rq);
 	rq->rq_flags |= RQF_STARTED;
 	return rq;
 }
 
-/*
- * One confusing aspect here is that we get called for a specific
- * hardware queue, but we may return a request that is for a
- * different hardware queue. This is because ssg-iosched has shared
- * state for all hardware queues, in terms of sorting, FIFOs, etc.
- */
 static struct request *ssg_dispatch_request(struct blk_mq_hw_ctx *hctx)
 {
 	struct ssg_data *ssg = hctx->queue->elevator->elevator_data;
 	struct request *rq;
+#if IS_ENABLED(CONFIG_BLK_SEC_STATS)
 	struct ssg_request_info *rqi;
+#endif
 
 	spin_lock(&ssg->lock);
 	rq = __ssg_dispatch_request(ssg);
 	spin_unlock(&ssg->lock);
 
+#if IS_ENABLED(CONFIG_BLK_SEC_STATS)
 	rqi = ssg_rq_info(ssg, rq);
 	if (likely(rqi))
 		rqi->data_size = blk_rq_bytes(rq);
+#endif
 
 	return rq;
 }
 
+#if IS_ENABLED(CONFIG_BLK_SEC_STATS)
 static void ssg_completed_request(struct request *rq, u64 now)
 {
 	struct ssg_data *ssg = rq->q->elevator->elevator_data;
@@ -437,6 +448,7 @@ static void ssg_completed_request(struct request *rq, u64 now)
 		blk_sec_stats_account_io_done(rq, rqi->data_size,
 				rqi->tgid, rqi->tg_name, rqi->tg_start_time);
 }
+#endif
 
 static void ssg_set_shallow_depth(struct ssg_data *ssg, struct blk_mq_tags *tags)
 {
@@ -466,8 +478,12 @@ static void ssg_depth_updated(struct blk_mq_hw_ctx *hctx)
 	kfree(ssg->rq_info);
 	ssg->rq_info = kmalloc_array(depth, sizeof(struct ssg_request_info),
 				     GFP_KERNEL | __GFP_ZERO);
-	if (ZERO_OR_NULL_PTR(ssg->rq_info))
+	if (ZERO_OR_NULL_PTR(ssg->rq_info)) {
 		ssg->rq_info = NULL;
+		ssg->rq_info_depth = 0;
+	} else {
+		ssg->rq_info_depth = depth;
+	}
 
 	ssg_set_shallow_depth(ssg, tags);
 	sbitmap_queue_min_shallow_depth(&tags->bitmap_tags,
@@ -499,11 +515,11 @@ static unsigned int ssg_tgroup_shallow_depth(struct blk_mq_alloc_data *data)
 {
 	struct ssg_data *ssg = data->q->elevator->elevator_data;
 	pid_t tgid = task_tgid_nr(current->group_leader);
-	int nr_requests = data->q->nr_requests;
+	unsigned int nr_requests = ssg->rq_info_depth;
 	int tgroup_rqs = 0;
-	int i;
+	unsigned int i;
 
-	if (unlikely(!ssg->rq_info))
+	if (unlikely(!ssg->rq_info || !nr_requests))
 		return 0;
 
 	for (i = 0; i < nr_requests; i++) {
@@ -555,6 +571,7 @@ static void ssg_exit_queue(struct elevator_queue *e)
 
 	BUG_ON(!list_empty(&ssg->fifo_list[READ]));
 	BUG_ON(!list_empty(&ssg->fifo_list[WRITE]));
+	BUG_ON(!list_empty(&ssg->sync_write_list));
 
 	kfree(ssg->rq_info);
 	kfree(ssg);
@@ -584,12 +601,14 @@ static int ssg_init_queue(struct request_queue *q, struct elevator_type *e)
 	ssg->queue = q;
 	INIT_LIST_HEAD(&ssg->fifo_list[READ]);
 	INIT_LIST_HEAD(&ssg->fifo_list[WRITE]);
+	INIT_LIST_HEAD(&ssg->sync_write_list);
 	ssg->sort_list[READ] = RB_ROOT;
 	ssg->sort_list[WRITE] = RB_ROOT;
-	ssg->fifo_expire[READ] = read_expire;
-	ssg->fifo_expire[WRITE] = write_expire;
+	ssg->fifo_expire[READ] = msecs_to_jiffies(read_expire_ms);
+	ssg->fifo_expire[WRITE] = msecs_to_jiffies(write_expire_ms);
+	ssg->sync_write_expire = msecs_to_jiffies(sync_write_expire_ms);
 	ssg->max_write_starvation = max_write_starvation;
-	ssg->front_merges = 1;
+	ssg->front_merges = 0;
 
 	atomic_set(&ssg->allocated_rqs, 0);
 	atomic_set(&ssg->async_write_rqs, 0);
@@ -597,8 +616,12 @@ static int ssg_init_queue(struct request_queue *q, struct elevator_type *e)
 		q->nr_requests * congestion_threshold / 100U;
 	ssg->rq_info = kmalloc_array(q->nr_requests, sizeof(struct ssg_request_info),
 				     GFP_KERNEL | __GFP_ZERO);
-	if (ZERO_OR_NULL_PTR(ssg->rq_info))
+	if (ZERO_OR_NULL_PTR(ssg->rq_info)) {
 		ssg->rq_info = NULL;
+		ssg->rq_info_depth = 0;
+	} else {
+		ssg->rq_info_depth = q->nr_requests;
+	}
 
 	spin_lock_init(&ssg->lock);
 	spin_lock_init(&ssg->zone_lock);
@@ -695,8 +718,13 @@ static void ssg_insert_request(struct blk_mq_hw_ctx *hctx, struct request *rq,
 		/*
 		 * set expire time and add to fifo list
 		 */
-		rq->fifo_time = jiffies + ssg->fifo_expire[data_dir];
-		list_add_tail(&rq->queuelist, &ssg->fifo_list[data_dir]);
+		if (data_dir == WRITE && op_is_sync(rq->cmd_flags)) {
+			rq->fifo_time = jiffies + ssg->sync_write_expire;
+			list_add_tail(&rq->queuelist, &ssg->sync_write_list);
+		} else {
+			rq->fifo_time = jiffies + ssg->fifo_expire[data_dir];
+			list_add_tail(&rq->queuelist, &ssg->fifo_list[data_dir]);
+		}
 	}
 }
 
@@ -717,10 +745,6 @@ static void ssg_insert_requests(struct blk_mq_hw_ctx *hctx,
 	spin_unlock(&ssg->lock);
 }
 
-/*
- * Nothing to do here. This is defined only to ensure that .finish_request
- * method is called upon request completion.
- */
 static void ssg_prepare_request(struct request *rq, struct bio *bio)
 {
 	struct ssg_data *ssg = rq->q->elevator->elevator_data;
@@ -732,30 +756,19 @@ static void ssg_prepare_request(struct request *rq, struct bio *bio)
 	if (likely(rqi)) {
 		rqi->tgid = task_tgid_nr(current->group_leader);
 
+#if IS_ENABLED(CONFIG_MQ_IOSCHED_SSG_CGROUP)
 		rcu_read_lock();
 		rqi->blkg = blkg_lookup(css_to_blkcg(blkcg_css()), rq->q);
-		ssg_blkcg_inc_rq(rqi->blkg);
+		if (!ssg_blkcg_inc_rq(rqi->blkg))
+			rqi->blkg = NULL;
 		rcu_read_unlock();
+#endif
 	}
 
 	if (ssg_op_is_async_write(rq->cmd_flags))
 		atomic_inc(&ssg->async_write_rqs);
 }
 
-/*
- * For zoned block devices, write unlock the target zone of
- * completed write requests. Do this while holding the zone lock
- * spinlock so that the zone is never unlocked while ssg_fifo_request()
- * or ssg_next_request() are executing. This function is called for
- * all requests, whether or not these requests complete successfully.
- *
- * For a zoned block device, __ssg_dispatch_request() may have stopped
- * dispatching requests if all the queued requests are write requests directed
- * at zones that are already locked due to on-going write requests. To ensure
- * write request dispatch progress in this case, mark the queue as needing a
- * restart to ensure that the queue is run again after completion of the
- * request and zones being unlocked.
- */
 static void ssg_finish_request(struct request *rq)
 {
 	struct request_queue *q = rq->q;
@@ -767,7 +780,8 @@ static void ssg_finish_request(struct request *rq)
 
 		spin_lock_irqsave(&ssg->zone_lock, flags);
 		blk_req_zone_write_unlock(rq);
-		if (!list_empty(&ssg->fifo_list[WRITE]))
+		if (!list_empty(&ssg->fifo_list[WRITE]) ||
+		    !list_empty(&ssg->sync_write_list))
 			blk_mq_sched_mark_restart_hctx(rq->mq_hctx);
 		spin_unlock_irqrestore(&ssg->zone_lock, flags);
 	}
@@ -781,8 +795,10 @@ static void ssg_finish_request(struct request *rq)
 	if (likely(rqi)) {
 		rqi->tgid = 0;
 
+#if IS_ENABLED(CONFIG_MQ_IOSCHED_SSG_CGROUP)
 		ssg_blkcg_dec_rq(rqi->blkg);
 		rqi->blkg = NULL;
+#endif
 	}
 
 	if (ssg_op_is_async_write(rq->cmd_flags))
@@ -794,8 +810,9 @@ static bool ssg_has_work(struct blk_mq_hw_ctx *hctx)
 	struct ssg_data *ssg = hctx->queue->elevator->elevator_data;
 
 	return !list_empty_careful(&ssg->dispatch) ||
-		!list_empty_careful(&ssg->fifo_list[0]) ||
-		!list_empty_careful(&ssg->fifo_list[1]);
+		!list_empty_careful(&ssg->fifo_list[READ]) ||
+		!list_empty_careful(&ssg->sync_write_list) ||
+		!list_empty_careful(&ssg->fifo_list[WRITE]);
 }
 
 /*
@@ -825,6 +842,7 @@ static ssize_t __FUNC(struct elevator_queue *e, char *page)		\
 }
 SHOW_FUNCTION(ssg_read_expire_show, ssg->fifo_expire[READ], 1);
 SHOW_FUNCTION(ssg_write_expire_show, ssg->fifo_expire[WRITE], 1);
+SHOW_FUNCTION(ssg_sync_write_expire_show, ssg->sync_write_expire, 1);
 SHOW_FUNCTION(ssg_max_write_starvation_show, ssg->max_write_starvation, 0);
 SHOW_FUNCTION(ssg_front_merges_show, ssg->front_merges, 0);
 SHOW_FUNCTION(ssg_tgroup_shallow_depth_show, ssg->tgroup_shallow_depth, 0);
@@ -849,7 +867,8 @@ static ssize_t __FUNC(struct elevator_queue *e, const char *page, size_t count)	
 }
 STORE_FUNCTION(ssg_read_expire_store, &ssg->fifo_expire[READ], 0, INT_MAX, 1);
 STORE_FUNCTION(ssg_write_expire_store, &ssg->fifo_expire[WRITE], 0, INT_MAX, 1);
-STORE_FUNCTION(ssg_max_write_starvation_store, &ssg->max_write_starvation, INT_MIN, INT_MAX, 0);
+STORE_FUNCTION(ssg_sync_write_expire_store, &ssg->sync_write_expire, 0, INT_MAX, 1);
+STORE_FUNCTION(ssg_max_write_starvation_store, &ssg->max_write_starvation, 1, INT_MAX, 0);
 STORE_FUNCTION(ssg_front_merges_store, &ssg->front_merges, 0, 1, 0);
 #undef STORE_FUNCTION
 
@@ -862,6 +881,7 @@ STORE_FUNCTION(ssg_front_merges_store, &ssg->front_merges, 0, 1, 0);
 static struct elv_fs_entry ssg_attrs[] = {
 	SSG_ATTR(read_expire),
 	SSG_ATTR(write_expire),
+	SSG_ATTR(sync_write_expire),
 	SSG_ATTR(max_write_starvation),
 	SSG_ATTR(front_merges),
 	SSG_ATTR_RO(tgroup_shallow_depth),
@@ -982,7 +1002,9 @@ static struct elevator_type ssg_iosched = {
 	.ops = {
 		.insert_requests = ssg_insert_requests,
 		.dispatch_request = ssg_dispatch_request,
+#if IS_ENABLED(CONFIG_BLK_SEC_STATS)
 		.completed_request = ssg_completed_request,
+#endif
 		.prepare_request = ssg_prepare_request,
 		.finish_request = ssg_finish_request,
 		.next_request = elv_rb_latter_request,

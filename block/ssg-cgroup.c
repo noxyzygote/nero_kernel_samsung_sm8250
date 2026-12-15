@@ -12,8 +12,6 @@
 #include "blk-mq-tag.h"
 #include "ssg-cgroup.h"
 
-
-
 static struct blkcg_policy ssg_blkcg_policy;
 
 static inline struct ssg_blkcg *cpd_to_ssg_blkcg(struct blkcg_policy_data *cpd)
@@ -35,7 +33,6 @@ static inline struct ssg_blkg *blkg_to_ssg_blkg(struct blkcg_gq *blkg)
 {
 	return pd_to_ssg_blkg(blkg_to_pd(blkg, &ssg_blkcg_policy));
 }
-
 
 static inline struct ssg_blkcg *css_to_ssg_blkcg(struct cgroup_subsys_state *css)
 {
@@ -66,7 +63,7 @@ static void ssg_blkcg_cpd_init(struct blkcg_policy_data *cpd)
 	if (!ssg_blkcg)
 		return;
 
-	ssg_blkcg->max_available_ratio = 25;
+	ssg_blkcg->max_available_ratio = 100;
 }
 
 static void ssg_blkcg_cpd_free(struct blkcg_policy_data *cpd)
@@ -84,6 +81,12 @@ static void ssg_blkcg_set_shallow_depth(struct ssg_blkcg *ssg_blkcg,
 {
 	unsigned int depth = tags->bitmap_tags.sb.depth;
 	unsigned int map_nr = tags->bitmap_tags.sb.map_nr;
+
+	if (ssg_blkcg->max_available_ratio >= 100) {
+		ssg_blkg->max_available_rqs = INT_MAX;
+		ssg_blkg->shallow_depth = 0;
+		return;
+	}
 
 	ssg_blkg->max_available_rqs =
 		depth * ssg_blkcg->max_available_ratio / 100U;
@@ -142,7 +145,7 @@ unsigned int ssg_blkcg_shallow_depth(struct request_queue *q)
 	blkg = blkg_lookup(css_to_blkcg(blkcg_css()), q);
 	ssg_blkg = BLKG_TO_SSG_BLKG(blkg);
 
-	if (ssg_blkg &&
+	if (ssg_blkg && ssg_blkg->shallow_depth &&
 	    atomic_read(&ssg_blkg->current_rqs) >=
 		    ssg_blkg->max_available_rqs)
 		shallow_depth = ssg_blkg->shallow_depth;
@@ -176,24 +179,33 @@ void ssg_blkcg_depth_updated(struct blk_mq_hw_ctx *hctx)
 	rcu_read_unlock();
 }
 
-void ssg_blkcg_inc_rq(struct blkcg_gq *blkg)
+bool ssg_blkcg_inc_rq(struct blkcg_gq *blkg)
 {
-	struct ssg_blkg *ssg_blkg = BLKG_TO_SSG_BLKG(blkg);
+	struct ssg_blkg *ssg_blkg;
 
-	if (!ssg_blkg)
-		return;
+	if (!blkg)
+		return false;
+
+	ssg_blkg = BLKG_TO_SSG_BLKG(blkg);
+	if (!ssg_blkg || !atomic_inc_not_zero(&blkg->refcnt))
+		return false;
 
 	atomic_inc(&ssg_blkg->current_rqs);
+	return true;
 }
 
 void ssg_blkcg_dec_rq(struct blkcg_gq *blkg)
 {
-	struct ssg_blkg *ssg_blkg = BLKG_TO_SSG_BLKG(blkg);
+	struct ssg_blkg *ssg_blkg;
 
-	if (!ssg_blkg)
+	if (!blkg)
 		return;
 
-	atomic_dec(&ssg_blkg->current_rqs);
+	ssg_blkg = BLKG_TO_SSG_BLKG(blkg);
+	if (ssg_blkg)
+		atomic_dec(&ssg_blkg->current_rqs);
+
+	blkg_put(blkg);
 }
 
 static int ssg_blkcg_show_max_available_ratio(struct seq_file *sf, void *v)

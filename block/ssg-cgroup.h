@@ -24,40 +24,42 @@ extern int ssg_blkcg_activate(struct request_queue *q);
 extern void ssg_blkcg_deactivate(struct request_queue *q);
 extern unsigned int ssg_blkcg_shallow_depth(struct request_queue *q);
 extern void ssg_blkcg_depth_updated(struct blk_mq_hw_ctx *hctx);
-extern void ssg_blkcg_inc_rq(struct blkcg_gq *blkg);
+extern bool ssg_blkcg_inc_rq(struct blkcg_gq *blkg);
 extern void ssg_blkcg_dec_rq(struct blkcg_gq *blkg);
 #else
-int ssg_blkcg_init(void)
-{
-	return 0;
-}
-void ssg_blkcg_exit(void)
-{
-}
-
-int ssg_blkcg_activate(struct request_queue *q)
+static inline int ssg_blkcg_init(void)
 {
 	return 0;
 }
 
-void ssg_blkcg_deactivate(struct request_queue *q)
+static inline void ssg_blkcg_exit(void)
 {
 }
 
-unsigned int ssg_blkcg_shallow_depth(struct request_queue *q)
+static inline int ssg_blkcg_activate(struct request_queue *q)
 {
 	return 0;
 }
 
-void ssg_blkcg_depth_updated(struct blk_mq_hw_ctx *hctx)
+static inline void ssg_blkcg_deactivate(struct request_queue *q)
 {
 }
 
-void ssg_blkcg_inc_rq(struct blkcg_gq *blkg)
+static inline unsigned int ssg_blkcg_shallow_depth(struct request_queue *q)
+{
+	return 0;
+}
+
+static inline void ssg_blkcg_depth_updated(struct blk_mq_hw_ctx *hctx)
 {
 }
 
-void ssg_blkcg_dec_rq(struct blkcg_gq *blkg)
+static inline bool ssg_blkcg_inc_rq(struct blkcg_gq *blkg)
+{
+	return false;
+}
+
+static inline void ssg_blkcg_dec_rq(struct blkcg_gq *blkg)
 {
 }
 #endif
