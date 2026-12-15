@@ -138,7 +138,7 @@ struct zram {
 	unsigned long *bitmap;
 	unsigned long nr_pages;
 #endif
-#ifdef CONFIG_ZRAM_MEMORY_TRACKING
+#if defined(CONFIG_ZRAM_MEMORY_TRACKING) && defined(CONFIG_DEBUG_FS)
 	struct dentry *debugfs_dir;
 #endif
 	atomic_t pp_in_progress;
