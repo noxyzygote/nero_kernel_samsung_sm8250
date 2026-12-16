@@ -4238,6 +4238,31 @@ static void clear_mm_walk(void)
 		kfree(walk);
 }
 
+static inline void prefetchw_next_lru_page(struct page *page,
+					   struct list_head *base)
+{
+	if (page->lru.next != base) {
+		struct page *next;
+
+		next = list_entry(page->lru.next, struct page, lru);
+		prefetchw(&next->flags);
+	}
+}
+
+static inline void flush_lru_batch(struct list_head *head,
+				   struct list_head **batch_end,
+				   struct list_head *dst)
+{
+	LIST_HEAD(movable);
+
+	if (!*batch_end)
+		return;
+
+	list_cut_position(&movable, head, *batch_end);
+	list_splice_tail_init(&movable, dst);
+	*batch_end = NULL;
+}
+
 static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
 {
 	int zone;
@@ -4245,34 +4270,65 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	int hist = lru_hist_from_seq(lrugen->min_seq[type]);
 	int new_gen, old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
+	int target_gen = (old_gen + 1) % MAX_NR_GENS;
+
+	if (type == LRU_GEN_FILE && swappiness == SWAPPINESS_ANON_ONLY)
+		goto done;
 
 	if (type == LRU_GEN_ANON && !swappiness)
 		goto done;
 
 	/* prevent cold/hot inversion if the type is evictable */
 	for (zone = 0; zone < MAX_NR_ZONES; zone++) {
+		struct list_head *target_list = &lrugen->lists[target_gen][type][zone];
 		struct list_head *head = &lrugen->lists[old_gen][type][zone];
+		struct list_head *pos = head->next;
+		struct list_head *batch_end = NULL;
+		long delta = 0;
 
-		while (!list_empty(head)) {
-			struct page *page = lru_to_page(head);
+		while (pos != head) {
+			struct page *page = list_entry(pos, struct page, lru);
+			long nr_pages = hpage_nr_pages(page);
 			int refs = page_lru_refs(page);
-			int tier = lru_tier_from_refs(refs);
-			int delta = hpage_nr_pages(page);
+			bool gen_increased;
 
 			VM_WARN_ON_ONCE_PAGE(PageUnevictable(page), page);
 			VM_WARN_ON_ONCE_PAGE(PageActive(page), page);
 			VM_WARN_ON_ONCE_PAGE(page_is_file_cache(page) != type, page);
 			VM_WARN_ON_ONCE_PAGE(page_zonenum(page) != zone, page);
 
-			new_gen = page_inc_gen(lruvec, page, false);
-			list_move_tail(&page->lru, &lrugen->lists[new_gen][type][zone]);
+			prefetchw_next_lru_page(page, head);
+			pos = pos->next;
+			new_gen = __page_inc_gen(lruvec, page, old_gen, false,
+						 &gen_increased);
+			/*
+			 * If gen_increased is false, this is a promotion. Put pages
+			 * at the head of the promoted gen. Otherwise, batch-move
+			 * them to the tail of the second-oldest gen.
+			 */
+			if (gen_increased) {
+				int tier = lru_tier_from_refs(refs);
 
-			WRITE_ONCE(lrugen->protected[hist][type][tier],
-				   lrugen->protected[hist][type][tier] + delta);
+				delta += nr_pages;
+				batch_end = &page->lru;
+				WRITE_ONCE(lrugen->protected[hist][type][tier],
+					   lrugen->protected[hist][type][tier] + nr_pages);
+			} else {
+				flush_lru_batch(head, &batch_end, target_list);
+				list_move(&page->lru, &lrugen->lists[new_gen][type][zone]);
+			}
 
 			if (!--remaining)
-				return false;
+				break;
 		}
+		flush_lru_batch(head, &batch_end, target_list);
+
+		if (delta) {
+			atomic_long_sub(delta, &lrugen->nr_pages[old_gen][type][zone]);
+			atomic_long_add(delta, &lrugen->nr_pages[target_gen][type][zone]);
+		}
+		if (!remaining)
+			return false;
 	}
 done:
 	reset_ctrl_pos(lruvec, type, true);
