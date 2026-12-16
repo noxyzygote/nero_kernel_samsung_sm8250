@@ -142,27 +142,36 @@ static void tcp_westwood_cong_control(struct sock *sk, const struct rate_sample 
 		w->rtt_cnt++;
 	}
 
-	bw = (u64)rs->delivered * BW_UNIT;
-	do_div(bw, rs->interval_us);
-	minmax_running_max(&w->bw, 10, w->rtt_cnt, bw);
+	bw = 0;
+	if (rs->delivered > 0 && rs->interval_us > 0) {
+		bw = (u64)rs->delivered * BW_UNIT;
+		do_div(bw, rs->interval_us);
+		if (!rs->is_app_limited || bw >= minmax_get(&w->bw))
+			minmax_running_max(&w->bw, 10, w->rtt_cnt, bw);
+	}
 
 	if (rs->rtt_us > 0 && rs->rtt_us <= w->min_rtt_us)
 		w->min_rtt_us = rs->rtt_us;
 
 	w->prev_ca_state = state;
-	if (state == TCP_CA_Recovery && prev_state != TCP_CA_Recovery) {
+	if ((state == TCP_CA_Recovery || state == TCP_CA_CWR) &&
+	    prev_state != state) {
 		if (w->min_rtt_us == 0x7fffffff)
 			w->last_bdp = TCP_INIT_CWND;
 		else {
 			bw = minmax_get(&w->bw);
 			bdp = (u64)bw * w->min_rtt_us;
-			w->last_bdp = (((bdp * CAL_UNIT) >> CAL_SCALE) + BW_UNIT - 1) / BW_UNIT;
+			w->last_bdp = max_t(u32, 2,
+				(((bdp * CAL_UNIT) >> CAL_SCALE) + BW_UNIT - 1) / BW_UNIT);
 		}
-		tp->snd_ssthresh = max_t(u32, 2, tp->snd_cwnd >> 1);
-	} else if (state == TCP_CA_Open && prev_state != TCP_CA_Open) {
-		tp->snd_cwnd = w->last_bdp;
+		tp->snd_ssthresh = max_t(u32, 2, w->last_bdp);
+	} else if (state == TCP_CA_Open &&
+		   (prev_state == TCP_CA_Recovery ||
+		    prev_state == TCP_CA_CWR ||
+		    prev_state == TCP_CA_Loss)) {
+		tp->snd_cwnd = max_t(u32, 2, w->last_bdp);
 		tcp_westwood_cwnd_reduction(sk, rs->acked_sacked, 1);
-	} else if (state == TCP_CA_Open) {
+	} else if (state == TCP_CA_Open || state == TCP_CA_Disorder) {
 		tcp_reno_cong_avoid(sk, 0, rs->acked_sacked);
 	}
 	if (debug)
