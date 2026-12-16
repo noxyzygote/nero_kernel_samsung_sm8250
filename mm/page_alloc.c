@@ -204,6 +204,21 @@ static inline void set_pcppage_migratetype(struct page *page, int migratetype)
 	page->index = migratetype;
 }
 
+static inline unsigned int order_to_pindex(int migratetype, int order)
+{
+	return (MIGRATE_PCPTYPES * order) + migratetype;
+}
+
+static inline int pindex_to_order(unsigned int pindex)
+{
+	return pindex / MIGRATE_PCPTYPES;
+}
+
+static inline bool pcp_allowed_order(unsigned int order)
+{
+	return order <= PAGE_ALLOC_COSTLY_ORDER;
+}
+
 #ifdef CONFIG_PM_SLEEP
 /*
  * The following functions are used by the suspend/hibernate code to temporarily
@@ -1209,9 +1224,9 @@ static __always_inline bool free_pages_prepare(struct page *page,
 }
 
 #ifdef CONFIG_DEBUG_VM
-static inline bool free_pcp_prepare(struct page *page)
+static inline bool free_pcp_prepare(struct page *page, unsigned int order)
 {
-	return free_pages_prepare(page, 0, true);
+	return free_pages_prepare(page, order, true);
 }
 
 static inline bool bulkfree_pcp_prepare(struct page *page)
@@ -1219,9 +1234,9 @@ static inline bool bulkfree_pcp_prepare(struct page *page)
 	return false;
 }
 #else
-static bool free_pcp_prepare(struct page *page)
+static bool free_pcp_prepare(struct page *page, unsigned int order)
 {
-	return free_pages_prepare(page, 0, false);
+	return free_pages_prepare(page, order, false);
 }
 
 static bool bulkfree_pcp_prepare(struct page *page)
@@ -1230,10 +1245,10 @@ static bool bulkfree_pcp_prepare(struct page *page)
 }
 #endif /* CONFIG_DEBUG_VM */
 
-static inline void prefetch_buddy(struct page *page)
+static inline void prefetch_buddy(struct page *page, unsigned int order)
 {
 	unsigned long pfn = page_to_pfn(page);
-	unsigned long buddy_pfn = __find_buddy_pfn(pfn, 0);
+	unsigned long buddy_pfn = __find_buddy_pfn(pfn, order);
 	struct page *buddy = page + (buddy_pfn - pfn);
 
 	prefetch(buddy);
@@ -1266,6 +1281,7 @@ static void free_pcppages_bulk(struct zone *zone, struct list_head *head,
 	 */
 	list_for_each_entry_safe(page, tmp, head, lru) {
 		int mt = get_pcppage_migratetype(page);
+		unsigned int order = page_private(page);
 
 		if (page_zone(page) != zone) {
 			/*
@@ -1286,9 +1302,10 @@ static void free_pcppages_bulk(struct zone *zone, struct list_head *head,
 		if (unlikely(isolated_pageblocks))
 			mt = get_pageblock_migratetype(page);
 
+		set_page_private(page, 0);
 		list_del(&page->lru);
-		__free_one_page(page, page_to_pfn(page), zone, 0, mt);
-		trace_mm_page_pcpu_drain(page, 0, mt);
+		__free_one_page(page, page_to_pfn(page), zone, order, mt);
+		trace_mm_page_pcpu_drain(page, order, mt);
 	}
 	spin_unlock_irqrestore(&zone->lock, flags);
 
@@ -1306,9 +1323,8 @@ static void free_pcppages_bulk(struct zone *zone, struct list_head *head,
 
 static void isolate_pcp_pages(int count, struct per_cpu_pages *pcp,
 			      struct list_head *dst)
-
 {
-	int migratetype = 0;
+	int pindex = NR_PCP_LISTS;
 	int batch_free = 0;
 	int prefetch_nr = 0;
 	struct page *page;
@@ -1318,50 +1334,45 @@ static void isolate_pcp_pages(int count, struct per_cpu_pages *pcp,
 	 * below while (list_empty(list)) loop.
 	 */
 	count = min(pcp->count, count);
-	while (count) {
+	while (count > 0) {
 		struct list_head *list;
+		unsigned int order;
+		int nr_pages;
 
 		/*
-		 * Remove pages from lists in a round-robin fashion. A
-		 * batch_free count is maintained that is incremented when an
-		 * empty list is encountered.  This is so more pages are freed
-		 * off fuller lists instead of spinning excessively around empty
-		 * lists
+		 * Remove pages from lists in a round-robin fashion starting
+		 * from high-order lists so high-order blocks are returned to
+		 * the buddy allocator first.
 		 */
 		do {
 			batch_free++;
-			if (++migratetype == MIGRATE_PCPTYPES)
-				migratetype = 0;
-			list = &pcp->lists[migratetype];
+			if (--pindex < 0)
+				pindex = NR_PCP_LISTS - 1;
+			list = &pcp->lists[pindex];
 		} while (list_empty(list));
 
 		/* This is the only non-empty list. Free them all. */
-		if (batch_free == MIGRATE_PCPTYPES)
+		if (batch_free == NR_PCP_LISTS)
 			batch_free = count;
 
+		order = pindex_to_order(pindex);
+		nr_pages = 1 << order;
 		do {
 			page = list_last_entry(list, struct page, lru);
 			/* must delete to avoid corrupting pcp list */
 			list_del(&page->lru);
-			pcp->count--;
+			pcp->count -= nr_pages;
+			count -= nr_pages;
 
 			if (bulkfree_pcp_prepare(page))
 				continue;
 
+			set_page_private(page, order);
 			list_add_tail(&page->lru, dst);
 
-			/*
-			 * We are going to put the page back to the global
-			 * pool, prefetch its buddy to speed up later access
-			 * under zone->lock. It is believed the overhead of
-			 * an additional test and calculating buddy_pfn here
-			 * can be offset by reduced memory latency later. To
-			 * avoid excessive prefetching due to large count, only
-			 * prefetch buddy for the first pcp->batch nr of pages.
-			 */
 			if (prefetch_nr++ < pcp->batch)
-				prefetch_buddy(page);
-		} while (--count && --batch_free && !list_empty(list));
+				prefetch_buddy(page, order);
+		} while (count > 0 && --batch_free && !list_empty(list));
 	}
 }
 
@@ -2089,21 +2100,23 @@ static inline bool free_pages_prezeroed(void)
 }
 
 #ifdef CONFIG_DEBUG_VM
-static bool check_pcp_refill(struct page *page)
+static bool check_new_pages(struct page *page, unsigned int order);
+
+static bool check_pcp_refill(struct page *page, unsigned int order)
 {
 	return false;
 }
 
-static bool check_new_pcp(struct page *page)
+static bool check_new_pcp(struct page *page, unsigned int order)
 {
-	return check_new_page(page);
+	return check_new_pages(page, order);
 }
 #else
-static inline bool check_pcp_refill(struct page *page)
+static inline bool check_pcp_refill(struct page *page, unsigned int order)
 {
 	return false;
 }
-static inline bool check_new_pcp(struct page *page)
+static inline bool check_new_pcp(struct page *page, unsigned int order)
 {
 	return false;
 }
@@ -2820,7 +2833,7 @@ static int rmqueue_bulk(struct zone *zone, unsigned int order,
 			spin_lock(&zone->lock);
 		}
 
-		if (unlikely(check_pcp_refill(page)))
+		if (unlikely(check_pcp_refill(page, order)))
 			continue;
 
 		/*
@@ -2852,7 +2865,7 @@ static int rmqueue_bulk(struct zone *zone, unsigned int order,
 }
 
 static int nr_pcp_alloc(struct per_cpu_pages *pcp, struct zone *zone,
-			int *new_high, u8 *new_alloc_factor)
+			unsigned int order, int *new_high, u8 *new_alloc_factor)
 {
 	struct per_cpu_pageset *pset =
 		container_of(pcp, struct per_cpu_pageset, pcp);
@@ -2867,8 +2880,8 @@ static int nr_pcp_alloc(struct per_cpu_pages *pcp, struct zone *zone,
 	*new_high = high;
 	*new_alloc_factor = alloc_factor;
 
-	/* Check for PCP disabled or boot pageset */
-	if (unlikely(high < base_batch))
+	/* Check for PCP disabled, boot pageset, or high-order allocation */
+	if (unlikely(high < base_batch) || order > 0)
 		return 1;
 
 	batch = base_batch << alloc_factor;
@@ -2902,12 +2915,12 @@ static struct list_head *get_populated_pcp_list(struct zone *zone,
 			unsigned int order, struct per_cpu_pages *pcp,
 			int migratetype, unsigned int alloc_flags)
 {
-	struct list_head *list = &pcp->lists[migratetype];
+	struct list_head *list = &pcp->lists[order_to_pindex(migratetype, order)];
 
 	if (list_empty(list)) {
 		int new_high;
 		u8 new_alloc_factor;
-		int batch = nr_pcp_alloc(pcp, zone, &new_high,
+		int batch = nr_pcp_alloc(pcp, zone, order, &new_high,
 					 &new_alloc_factor);
 		int alloced = rmqueue_bulk(zone, order, batch, list,
 					   migratetype, alloc_flags);
@@ -2916,7 +2929,7 @@ static struct list_head *get_populated_pcp_list(struct zone *zone,
 			struct per_cpu_pageset *pset =
 				container_of(pcp, struct per_cpu_pageset, pcp);
 
-			pcp->count += alloced;
+			pcp->count += alloced << order;
 			pcp->high = new_high;
 			pset->alloc_factor = new_alloc_factor;
 		}
@@ -3023,7 +3036,7 @@ static void drain_pages_zone(unsigned int cpu, struct zone *zone)
 					   batch << CONFIG_PCP_BATCH_SCALE_MAX);
 
 			isolate_pcp_pages(to_drain, pcp, &dst);
-			count -= to_drain;
+			count = pcp->count;
 		}
 		local_irq_restore(flags);
 
@@ -3210,11 +3223,12 @@ void mark_free_pages(struct zone *zone)
 }
 #endif /* CONFIG_PM */
 
-static bool free_unref_page_prepare(struct page *page, unsigned long pfn)
+static bool free_unref_page_prepare(struct page *page, unsigned long pfn,
+				    unsigned int order)
 {
 	int migratetype;
 
-	if (!free_pcp_prepare(page))
+	if (!free_pcp_prepare(page, order))
 		return false;
 
 	migratetype = get_pfnblock_migratetype(page, pfn);
@@ -3222,25 +3236,32 @@ static bool free_unref_page_prepare(struct page *page, unsigned long pfn)
 	return true;
 }
 
-static int nr_pcp_free(struct per_cpu_pages *pcp, int batch, int high)
+static int nr_pcp_free(struct per_cpu_pages *pcp, int batch, int high,
+		       bool free_high)
 {
 	struct per_cpu_pageset *pset =
 		container_of(pcp, struct per_cpu_pageset, pcp);
 	int min_nr_free, max_nr_free;
 
 	/* Check for PCP disabled or boot pageset */
+	if (unlikely(high == 0))
+		return pcp->count;
 	if (unlikely(high < batch))
-		return 1;
+		return max(1, pcp->count - high);
 
 	/* Leave at least pcp->batch pages on the list */
 	min_nr_free = batch;
-	max_nr_free = high - batch;
+	max_nr_free = max(min_nr_free, high - batch);
 
 	/*
 	 * Increase the batch number to the number of consecutive
 	 * freed pages to reduce zone lock contention.
 	 */
-	return clamp_t(int, pset->free_count, min_nr_free, max_nr_free);
+	batch = clamp_t(int, pset->free_count, min_nr_free, max_nr_free);
+	if (free_high)
+		batch = max(batch, pcp->count - high + 1);
+
+	return batch;
 }
 
 static int nr_pcp_high(struct per_cpu_pages *pcp, struct zone *zone, int batch)
@@ -3287,31 +3308,36 @@ static int nr_pcp_high(struct per_cpu_pages *pcp, struct zone *zone, int batch)
 }
 
 static void free_unref_page_commit(struct page *page, unsigned long pfn,
-				   struct list_head *dst)
+				   unsigned int order, struct list_head *dst)
 {
 	struct zone *zone = page_zone(page);
 	struct per_cpu_pageset *pset;
 	struct per_cpu_pages *pcp;
 	int migratetype;
 	int high, batch;
+	unsigned int pindex;
 
 	migratetype = get_pcppage_migratetype(page);
-	__count_vm_event(PGFREE);
+	__count_vm_events(PGFREE, 1 << order);
 
 	/*
 	 * We only track unmovable, reclaimable, movable and cma on pcp lists.
 	 * Free ISOLATE pages back to the allocator because they are being
-	 * offlined but treat HIGHATOMIC as movable pages so we can get those
-	 * areas back if necessary. Otherwise, we may have to free
-	 * excessively into the page allocator
+	 * offlined. Treat order-0 HIGHATOMIC as movable pages, but return
+	 * high-order HIGHATOMIC blocks directly to preserve the reserve.
 	 */
-	if (migratetype > MIGRATE_RECLAIMABLE) {
+	if (migratetype >= MIGRATE_PCPTYPES) {
 		if (unlikely(is_migrate_isolate(migratetype))) {
-			free_one_page(zone, page, pfn, 0, migratetype);
+			free_one_page(zone, page, pfn, order, migratetype);
 			return;
 		}
-		if (migratetype == MIGRATE_HIGHATOMIC)
+		if (migratetype == MIGRATE_HIGHATOMIC) {
+			if (order > 0) {
+				free_one_page(zone, page, pfn, order, migratetype);
+				return;
+			}
 			migratetype = MIGRATE_MOVABLE;
+		}
 	}
 
 	pset = this_cpu_ptr(zone->pageset);
@@ -3322,36 +3348,42 @@ static void free_unref_page_commit(struct page *page, unsigned long pfn,
 	 * allocations.
 	 */
 	pset->alloc_factor >>= 1;
-	list_add(&page->lru, &pcp->lists[migratetype]);
-	pcp->count++;
+	pindex = order_to_pindex(migratetype, order);
+	list_add(&page->lru, &pcp->lists[pindex]);
+	pcp->count += 1 << order;
 
 	batch = READ_ONCE(pcp->batch);
 	if (pset->free_count < (batch << CONFIG_PCP_BATCH_SCALE_MAX))
-		pset->free_count++;
+		pset->free_count += 1 << order;
 
 	high = nr_pcp_high(pcp, zone, batch);
 	if (pcp->count >= high)
-		isolate_pcp_pages(nr_pcp_free(pcp, batch, high), pcp, dst);
+		isolate_pcp_pages(nr_pcp_free(pcp, batch, high, order > 0), pcp, dst);
 }
 
 /*
  * Free a 0-order page
  */
-void free_unref_page(struct page *page)
+static void free_unref_page_order(struct page *page, unsigned int order)
 {
 	unsigned long flags;
 	unsigned long pfn = page_to_pfn(page);
 	struct zone *zone = page_zone(page);
 	LIST_HEAD(dst);
 
-	if (!free_unref_page_prepare(page, pfn))
+	if (!free_unref_page_prepare(page, pfn, order))
 		return;
 
 	local_irq_save(flags);
-	free_unref_page_commit(page, pfn, &dst);
+	free_unref_page_commit(page, pfn, order, &dst);
 	local_irq_restore(flags);
 	if (!list_empty(&dst))
 		free_pcppages_bulk(zone, &dst, false);
+}
+
+void free_unref_page(struct page *page)
+{
+	free_unref_page_order(page, 0);
 }
 
 /*
@@ -3374,7 +3406,7 @@ void free_unref_page_list(struct list_head *list)
 	/* Prepare pages for freeing */
 	list_for_each_entry_safe(page, next, list, lru) {
 		pfn = page_to_pfn(page);
-		if (!free_unref_page_prepare(page, pfn))
+		if (!free_unref_page_prepare(page, pfn, 0))
 			list_del(&page->lru);
 		set_page_private(page, pfn);
 	}
@@ -3387,7 +3419,7 @@ void free_unref_page_list(struct list_head *list)
 		set_page_private(page, 0);
 		trace_mm_page_free_batched(page);
 		type = page_zonenum(page);
-		free_unref_page_commit(page, pfn, &dsts[type]);
+		free_unref_page_commit(page, pfn, 0, &dsts[type]);
 
 		/*
 		 * Guard against excessive IRQ disabled times when we get
@@ -3552,8 +3584,8 @@ static bool use_cma_first(struct zone *zone, unsigned int order, unsigned int al
 }
 #endif
 
-static struct page *__rmqueue_pcplist(struct zone *zone, int migratetype,
-			unsigned int alloc_flags,
+static struct page *__rmqueue_pcplist(struct zone *zone, unsigned int order,
+			int migratetype, unsigned int alloc_flags,
 			struct per_cpu_pages *pcp,
 			gfp_t gfp_flags)
 {
@@ -3563,8 +3595,9 @@ static struct page *__rmqueue_pcplist(struct zone *zone, int migratetype,
 	do {
 		/* First try to get CMA pages */
 		if (migratetype == MIGRATE_MOVABLE &&
-				gfp_flags & __GFP_CMA) {
-			list = get_populated_pcp_list(zone, 0, pcp,
+				(gfp_flags & __GFP_CMA) &&
+				(order == 0 || use_cma_first(zone, order, alloc_flags))) {
+			list = get_populated_pcp_list(zone, order, pcp,
 					get_cma_migrate_type(), alloc_flags);
 		}
 
@@ -3573,7 +3606,7 @@ static struct page *__rmqueue_pcplist(struct zone *zone, int migratetype,
 			 * Either CMA is not suitable or there are no
 			 * free CMA pages.
 			 */
-			list = get_populated_pcp_list(zone, 0, pcp,
+			list = get_populated_pcp_list(zone, order, pcp,
 					migratetype, alloc_flags);
 			if (unlikely(list == NULL) ||
 					unlikely(list_empty(list)))
@@ -3583,8 +3616,8 @@ static struct page *__rmqueue_pcplist(struct zone *zone, int migratetype,
 
 		page = list_first_entry(list, struct page, lru);
 		list_del(&page->lru);
-		pcp->count--;
-	} while (check_new_pcp(page));
+		pcp->count -= 1 << order;
+	} while (check_new_pcp(page, order));
 
 	return page;
 }
@@ -3606,7 +3639,7 @@ static struct page *rmqueue_pcplist(struct zone *preferred_zone,
 	 * See nr_pcp_free() where free_count is increased for subsequent frees.
 	 */
 	container_of(pcp, struct per_cpu_pageset, pcp)->free_count >>= 1;
-	page = __rmqueue_pcplist(zone,  migratetype, alloc_flags, pcp,
+	page = __rmqueue_pcplist(zone, order, migratetype, alloc_flags, pcp,
 				 gfp_flags);
 	if (page) {
 		__count_zid_vm_events(PGALLOC, page_zonenum(page), 1 << order);
@@ -3628,17 +3661,18 @@ struct page *rmqueue(struct zone *preferred_zone,
 	unsigned long flags;
 	struct page *page;
 
-	if (likely(order == 0)) {
-		page = rmqueue_pcplist(preferred_zone, zone, order,
-				gfp_flags, migratetype, alloc_flags);
-		goto out;
-	}
-
 	/*
 	 * We most definitely don't want callers attempting to
 	 * allocate greater than order-1 page units with __GFP_NOFAIL.
 	 */
 	WARN_ON_ONCE((gfp_flags & __GFP_NOFAIL) && (order > 1));
+
+	if (likely(pcp_allowed_order(order)) &&
+	    (order == 0 || !(alloc_flags & ALLOC_HARDER))) {
+		page = rmqueue_pcplist(preferred_zone, zone, order,
+				gfp_flags, migratetype, alloc_flags);
+		goto out;
+	}
 	spin_lock_irqsave(&zone->lock, flags);
 
 	do {
@@ -5333,8 +5367,8 @@ EXPORT_SYMBOL(get_zeroed_page);
 
 static inline void free_the_page(struct page *page, unsigned int order)
 {
-	if (order == 0)		/* Via pcp? */
-		free_unref_page(page);
+	if (pcp_allowed_order(order))	/* Via pcp? */
+		free_unref_page_order(page, order);
 	else
 		__free_pages_ok(page, order);
 }
@@ -6604,7 +6638,7 @@ static void pageset_init(struct per_cpu_pageset *p)
 	memset(p, 0, sizeof(*p));
 
 	pcp = &p->pcp;
-	for (migratetype = 0; migratetype < MIGRATE_PCPTYPES; migratetype++)
+	for (migratetype = 0; migratetype < NR_PCP_LISTS; migratetype++)
 		INIT_LIST_HEAD(&pcp->lists[migratetype]);
 
 	pcp->high = BOOT_PAGESET_HIGH;
