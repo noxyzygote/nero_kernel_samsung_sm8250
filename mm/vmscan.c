@@ -5038,8 +5038,6 @@ static int scan_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 	__count_memcg_events(memcg, item, isolated);
 	__count_memcg_events(memcg, PGREFILL, sorted);
 	__count_vm_events(PGSCAN_ANON + type, isolated);
-	if (type == LRU_GEN_FILE)
-		sc->nr.file_taken += isolated;
 
 	/*
 	 * There might not be eligible pages due to reclaim_idx. Check the
@@ -5151,8 +5149,14 @@ static int evict_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 		return scanned;
 retry:
 	reclaimed = shrink_page_list(&list, pgdat, sc, 0, &stat, false);
-	sc->nr.unqueued_dirty += stat.nr_unqueued_dirty;
 	sc->nr_reclaimed += reclaimed;
+
+	/*
+	 * If too many file cache pages in the coldest generation can't be
+	 * evicted due to being dirty, wake up the flusher immediately.
+	 */
+	if (stat.nr_unqueued_dirty && stat.nr_unqueued_dirty == isolated)
+		wakeup_flusher_threads(WB_REASON_VMSCAN);
 
 	list_for_each_entry_safe_reverse(page, next, &list, lru) {
 		DEFINE_MIN_SEQ(lruvec);
@@ -5316,7 +5320,8 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		if (nr_to_scan <= 0)
 			break;
 
-		delta = evict_pages(nr_to_scan, lruvec, sc, swappiness);
+		delta = evict_pages(min_t(long, nr_to_scan, MIN_LRU_BATCH),
+				    lruvec, sc, swappiness);
 		if (!delta)
 			break;
 
@@ -5329,13 +5334,6 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 		cond_resched();
 	}
-
-	/*
-	 * If too many file cache pages in the coldest generation can't be
-	 * evicted due to being dirty, wake up the flusher threads.
-	 */
-	if (sc->nr.unqueued_dirty && sc->nr.unqueued_dirty == sc->nr.file_taken)
-		wakeup_flusher_threads(WB_REASON_VMSCAN);
 
 	/* whether this lruvec should be rotated */
 	return nr_to_scan < 0;
