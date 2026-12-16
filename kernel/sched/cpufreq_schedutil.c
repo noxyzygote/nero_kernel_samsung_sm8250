@@ -40,6 +40,7 @@ struct sugov_policy {
 	u64			last_freq_update_time;
 	s64			freq_update_delay_ns;
 	unsigned int		freq_response_time_ms;
+	unsigned long		capacity;
 	unsigned int		next_freq;
 	unsigned int		cached_raw_freq;
 
@@ -150,20 +151,24 @@ static inline u64 sugov_calc_freq_response_ms(struct sugov_policy *sg_policy)
 
 static inline void sugov_update_response_time_mult(struct sugov_policy *sg_policy)
 {
-	unsigned long mult;
-	int cpu;
+	unsigned long cap, mult;
+	int cpu = cpumask_first(sg_policy->policy->cpus);
 
-	if (unlikely(!sg_policy->freq_response_time_ms))
+	cap = arch_scale_cpu_capacity(cpu);
+	if (unlikely(!sg_policy->freq_response_time_ms ||
+		     READ_ONCE(sg_policy->capacity) != cap)) {
+		WRITE_ONCE(sg_policy->capacity, cap);
 		sg_policy->freq_response_time_ms = sugov_calc_freq_response_ms(sg_policy);
+	}
 
 	mult = sg_policy->freq_response_time_ms * SCHED_CAPACITY_SCALE;
-	mult /=	sg_policy->tunables->response_time_ms;
+	mult /= sg_policy->tunables->response_time_ms;
 
 	if (SCHED_WARN_ON(!mult))
 		mult = SCHED_CAPACITY_SCALE;
 
 	for_each_cpu(cpu, sg_policy->policy->cpus)
-		per_cpu(response_time_mult, cpu) = mult;
+		WRITE_ONCE(per_cpu(response_time_mult, cpu), mult);
 }
 
 /*
@@ -212,6 +217,12 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 	 */
 	if (!cpufreq_this_cpu_can_update(sg_policy->policy))
 		return false;
+
+	if (unlikely(READ_ONCE(sg_policy->capacity) !=
+		     arch_scale_cpu_capacity(sg_policy->policy->cpu))) {
+		sugov_update_response_time_mult(sg_policy);
+		sg_policy->need_freq_update = true;
+	}
 
 	if (unlikely(READ_ONCE(sg_policy->limits_changed))) {
 		WRITE_ONCE(sg_policy->limits_changed, false);
@@ -392,15 +403,15 @@ static inline unsigned long sugov_apply_dvfs_headroom(unsigned long util, int cp
 	unsigned long cap, approx, h_max, growth, decay;
 	u64 delay;
 
-	if (!util)
-		return 0;
+	if (!util || !READ_ONCE(rq->nr_running))
+		return util;
 
 	/*
 	 * What is the possible worst case scenario for updating util_avg, ctx
 	 * switch or TICK?
 	 */
-	if (rq->cfs.h_nr_queued > 1) {
-		delay = min_t(u64, rq->curr->se.slice / 1000, TICK_USEC);
+	if (READ_ONCE(rq->cfs.h_nr_queued) > 1) {
+		delay = min_t(u64, READ_ONCE(rq->curr)->se.slice / 1000, TICK_USEC);
 		delay = max(delay, SUGOV_RATE_LIMIT_US);
 	} else {
 		delay = TICK_USEC;
@@ -1042,7 +1053,7 @@ static int sugov_init(struct cpufreq_policy *policy)
 	if (policy->cpu == 0)
 		tunables->response_time_ms = 4;
 	else if (policy->cpu == 4)
-		tunables->response_time_ms = 16;
+		tunables->response_time_ms = 20;
 	else if (policy->cpu == 7)
 		tunables->response_time_ms = 28;
 	else
@@ -1171,22 +1182,35 @@ static void sugov_limits(struct cpufreq_policy *policy)
 		cpufreq_policy_apply_limits(policy);
 		mutex_unlock(&sg_policy->work_lock);
 	} else {
+		unsigned long max_cap = arch_scale_cpu_capacity(policy->cpu);
+		unsigned long util = 0;
+		unsigned int j;
+
 		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+
+		if (unlikely(READ_ONCE(sg_policy->capacity) != max_cap))
+			sugov_update_response_time_mult(sg_policy);
 
 		/* Apply a changed policy limit even within the reduction delay. */
 		sg_policy->need_freq_update = true;
 		now = ktime_get_ns();
-		freq = policy->cur;
-		/*
-		 * cpufreq_driver_resolve_freq() has a clamp, so we do not need
-		 * to do any sort of additional validation here.
-		 */
-		freq = cpufreq_driver_resolve_freq(policy, freq);
 
-		if (sugov_update_next_freq(sg_policy, now, freq)) {
-			sg_policy->cached_raw_freq = freq;
-			cpufreq_driver_fast_switch(sg_policy->policy, freq);
+		for_each_cpu(j, policy->cpus) {
+			struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
+			unsigned long min_u, max_u, boost, u;
+
+			u = cpu_util_cfs(cpu_rq(j));
+			u = effective_cpu_util(j, u, &min_u, &max_u);
+			boost = (READ_ONCE(j_sg_cpu->iowait_boost) * max_cap) >>
+				SCHED_CAPACITY_SHIFT;
+			u = max(u, boost);
+			u = sugov_effective_cpu_perf(j, u, min_u, max_u);
+			util = max(util, u);
 		}
+		freq = get_next_freq(sg_policy, util, max_cap);
+
+		if (sugov_update_next_freq(sg_policy, now, freq))
+			cpufreq_driver_fast_switch(sg_policy->policy, freq);
 
 		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 	}

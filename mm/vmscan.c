@@ -5695,7 +5695,7 @@ static struct kobj_attribute lru_gen_enabled_attr = __ATTR_RW(enabled);
  * (leaving 100% of file page cache and hot foreground/game anon untouched).
  * Set to 0 to disable.
  */
-static unsigned int lru_gen_proactive_anon_pct __read_mostly = 61;
+static unsigned int lru_gen_proactive_anon_pct __read_mostly = 0;
 
 static ssize_t proactive_anon_pct_show(struct kobject *kobj,
 				       struct kobj_attribute *attr, char *buf)
