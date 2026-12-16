@@ -4106,7 +4106,7 @@ restart:
 
 		walk->mm_stats[MM_NONLEAF_FOUND]++;
 
-		if (!walk_pte_range(&val, addr, next, args))
+		if (!walk_pte_range(pmd + i, addr, next, args))
 			continue;
 
 		walk->mm_stats[MM_NONLEAF_ADDED]++;
@@ -4140,7 +4140,7 @@ restart:
 		if (!pud_present(val) || WARN_ON_ONCE((pud_trans_huge(val) || pud_devmap(val))))
 			continue;
 
-		walk_pmd_range(&val, addr, next, args);
+		walk_pmd_range(pud + i, addr, next, args);
 
 		if (need_resched() || walk->batched >= MAX_LRU_BATCH) {
 			end = (addr | ~PUD_MASK) + 1;
@@ -4915,7 +4915,7 @@ static bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_c
 
 static int scan_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 		      struct scan_control *sc, int type, int tier,
-		      struct list_head *list)
+		      struct list_head *list, int *isolated_out)
 {
 	int i;
 	int gen;
@@ -4989,6 +4989,7 @@ static int scan_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 	 * There might not be eligible pages due to reclaim_idx. Check the
 	 * remaining to prevent livelock if it's not making progress.
 	 */
+	*isolated_out = isolated;
 	return isolated || !remaining ? scanned : 0;
 }
 
@@ -5035,7 +5036,8 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
 
 static int isolate_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 			 struct scan_control *sc, int swappiness,
-			 int *type_scanned, struct list_head *list)
+			 int *type_scanned, struct list_head *list,
+			 int *isolated)
 {
 	int i;
 	int type = get_type_to_scan(lruvec, swappiness);
@@ -5046,7 +5048,7 @@ static int isolate_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 
 		*type_scanned = type;
 
-		scanned = scan_pages(nr_to_scan, lruvec, sc, type, tier, list);
+		scanned = scan_pages(nr_to_scan, lruvec, sc, type, tier, list, isolated);
 		if (scanned)
 			return scanned;
 
@@ -5061,6 +5063,7 @@ static int evict_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 {
 	int type;
 	int scanned;
+	int isolated = 0;
 	int reclaimed;
 	LIST_HEAD(list);
 	LIST_HEAD(clean);
@@ -5076,7 +5079,10 @@ static int evict_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 
 	spin_lock_irq(&lruvec_pgdat(lruvec)->lru_lock);
 
-	scanned = isolate_pages(nr_to_scan, lruvec, sc, swappiness, &type, &list);
+	scanned = isolate_pages(nr_to_scan, lruvec, sc, swappiness, &type, &list,
+				&isolated);
+	if (isolated)
+		__mod_node_page_state(pgdat, NR_ISOLATED_ANON + type, isolated);
 
 	scanned += try_to_inc_min_seq(lruvec, swappiness);
 
@@ -5143,6 +5149,9 @@ retry:
 		skip_retry = true;
 		goto retry;
 	}
+
+	if (isolated)
+		mod_node_page_state(pgdat, NR_ISOLATED_ANON + type, -isolated);
 
 	return scanned;
 }
