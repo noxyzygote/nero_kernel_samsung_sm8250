@@ -4182,6 +4182,10 @@ static void walk_mm(struct lruvec *lruvec, struct mm_struct *mm, struct lru_gen_
 		if (walk->max_seq != max_seq)
 			break;
 
+		/* avoid pinning the address space of an exiting process */
+		if (atomic_read(&mm->mm_users) <= 1)
+			break;
+
 		/* page_update_gen() requires stable page_memcg() */
 		if (!mem_cgroup_trylock_pages(memcg))
 			break;
@@ -6035,7 +6039,7 @@ static int run_cmd(char cmd, int memcg_id, int nid, unsigned long seq,
 		rcu_read_lock();
 
 		memcg = mem_cgroup_from_id(memcg_id);
-		if (!mem_cgroup_tryget(memcg))
+		if (!memcg || !mem_cgroup_tryget(memcg))
 			memcg = NULL;
 
 		rcu_read_unlock();
@@ -6048,6 +6052,8 @@ static int run_cmd(char cmd, int memcg_id, int nid, unsigned long seq,
 		goto done;
 
 	lruvec = get_lruvec(memcg, nid);
+	if (!READ_ONCE(lruvec->lrugen.enabled))
+		goto done;
 	sc->target_mem_cgroup = memcg;
 
 	if (swappiness < 0)
