@@ -4969,7 +4969,8 @@ static int scan_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 	int sorted = 0;
 	int scanned = 0;
 	int isolated = 0;
-	int remaining = min_t(unsigned long, nr_to_scan, MAX_LRU_BATCH);
+	int remaining = MAX_LRU_BATCH;
+	int nr_to_isolate = min_t(unsigned long, nr_to_scan, MIN_LRU_BATCH);
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 
@@ -5007,7 +5008,8 @@ static int scan_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 				skipped += delta;
 			}
 
-			if (!--remaining || max(isolated, skipped) >= MIN_LRU_BATCH)
+			if (!--remaining || isolated >= nr_to_isolate ||
+			    skipped >= MIN_LRU_BATCH)
 				break;
 		}
 
@@ -5016,7 +5018,7 @@ static int scan_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 			__count_zid_vm_events(PGSCAN_SKIP, zone, skipped);
 		}
 
-		if (!remaining || isolated >= MIN_LRU_BATCH)
+		if (!remaining || isolated >= nr_to_isolate)
 			break;
 	}
 
@@ -5030,11 +5032,12 @@ static int scan_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 	__count_vm_events(PGSCAN_ANON + type, isolated);
 
 	/*
-	 * There might not be eligible pages due to reclaim_idx. Check the
-	 * remaining to prevent livelock if it's not making progress.
+	 * Avoid premature fallback to the other type when sorting made
+	 * progress, while still allowing fallback if pages were only skipped
+	 * or the generation was already empty.
 	 */
 	*isolated_out = isolated;
-	return isolated || !remaining ? scanned : 0;
+	return isolated || sorted || !remaining ? scanned : 0;
 }
 
 static int get_tier_idx(struct lruvec *lruvec, int type)
@@ -5241,7 +5244,8 @@ static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
 	return evictable_min_seq(min_seq, swappiness) + MIN_NR_GENS == max_seq;
 }
 
-static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc, int swappiness)
+static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc,
+			   int swappiness, bool *aged)
 {
 	bool success;
 	unsigned long nr_to_scan;
@@ -5261,8 +5265,22 @@ static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc, int s
 	if (!success || sc->priority == DEF_PRIORITY)
 		return nr_to_scan >> sc->priority;
 
-	/* stop scanning this lruvec as it's low on cold pages */
-	return try_to_inc_max_seq(lruvec, max_seq, sc, swappiness, false) ? -1 : 0;
+	/* don't age repeatedly within the same pass while cold pages remain */
+	if (*aged && nr_to_scan)
+		return nr_to_scan >> sc->priority;
+
+	if (try_to_inc_max_seq(lruvec, max_seq, sc, swappiness, false)) {
+		*aged = true;
+		if (!nr_to_scan) {
+			max_seq = READ_ONCE(lruvec->lrugen.max_seq);
+			should_run_aging(lruvec, max_seq, swappiness, &nr_to_scan);
+		}
+		if (nr_to_scan)
+			return nr_to_scan >> sc->priority;
+		return -1;
+	}
+
+	return nr_to_scan ? (nr_to_scan >> sc->priority) : 0;
 }
 
 static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
@@ -5297,6 +5315,8 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	long nr_to_scan;
 	unsigned long scanned = 0;
+	bool aged = false;
+	bool aborted = false;
 	int swappiness = get_swappiness(lruvec, sc);
 
 	/* clean file pages are more likely to exist */
@@ -5306,11 +5326,12 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	while (true) {
 		int delta;
 
-		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness);
-		if (nr_to_scan <= 0)
+		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness, &aged);
+		if (nr_to_scan <= 0 || scanned >= nr_to_scan)
 			break;
 
-		delta = evict_pages(min_t(long, nr_to_scan, MIN_LRU_BATCH),
+		delta = evict_pages(min_t(long, nr_to_scan - scanned,
+					  MIN_LRU_BATCH),
 				    lruvec, sc, swappiness);
 		if (!delta)
 			break;
@@ -5319,14 +5340,16 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		if (scanned >= nr_to_scan)
 			break;
 
-		if (should_abort_scan(lruvec, sc))
+		if (should_abort_scan(lruvec, sc)) {
+			aborted = true;
 			break;
+		}
 
 		cond_resched();
 	}
 
 	/* whether this lruvec should be rotated */
-	return nr_to_scan < 0;
+	return nr_to_scan < 0 || (aged && !aborted);
 }
 
 static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
