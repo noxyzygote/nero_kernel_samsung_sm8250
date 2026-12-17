@@ -123,8 +123,8 @@
 
 struct hlist_head unix_socket_table[2 * UNIX_HASH_SIZE];
 EXPORT_SYMBOL_GPL(unix_socket_table);
-DEFINE_SPINLOCK(unix_table_lock);
-EXPORT_SYMBOL_GPL(unix_table_lock);
+spinlock_t unix_table_locks[2 * UNIX_HASH_SIZE];
+EXPORT_SYMBOL_GPL(unix_table_locks);
 static atomic_long_t unix_nr_socks;
 
 
@@ -263,16 +263,21 @@ static void __unix_insert_socket(struct hlist_head *list, struct sock *sk)
 
 static inline void unix_remove_socket(struct sock *sk)
 {
-	spin_lock(&unix_table_lock);
+	unsigned int hash = sk->sk_hash;
+
+	spin_lock(&unix_table_locks[hash]);
 	__unix_remove_socket(sk);
-	spin_unlock(&unix_table_lock);
+	spin_unlock(&unix_table_locks[hash]);
 }
 
 static inline void unix_insert_socket(struct hlist_head *list, struct sock *sk)
 {
-	spin_lock(&unix_table_lock);
+	unsigned int hash = list - unix_socket_table;
+
+	spin_lock(&unix_table_locks[hash]);
+	sk->sk_hash = hash;
 	__unix_insert_socket(list, sk);
-	spin_unlock(&unix_table_lock);
+	spin_unlock(&unix_table_locks[hash]);
 }
 
 static struct sock *__unix_find_socket_byname(struct net *net,
@@ -303,21 +308,21 @@ static inline struct sock *unix_find_socket_byname(struct net *net,
 {
 	struct sock *s;
 
-	spin_lock(&unix_table_lock);
+	spin_lock(&unix_table_locks[hash ^ type]);
 	s = __unix_find_socket_byname(net, sunname, len, type, hash);
 	if (s)
 		sock_hold(s);
-	spin_unlock(&unix_table_lock);
+	spin_unlock(&unix_table_locks[hash ^ type]);
 	return s;
 }
 
 static struct sock *unix_find_socket_byinode(struct inode *i)
 {
+	unsigned int hash = i->i_ino & (UNIX_HASH_SIZE - 1);
 	struct sock *s;
 
-	spin_lock(&unix_table_lock);
-	sk_for_each(s,
-		    &unix_socket_table[i->i_ino & (UNIX_HASH_SIZE - 1)]) {
+	spin_lock(&unix_table_locks[hash]);
+	sk_for_each(s, &unix_socket_table[hash]) {
 		struct dentry *dentry = unix_sk(s)->path.dentry;
 
 		if (dentry && d_backing_inode(dentry) == i) {
@@ -327,7 +332,7 @@ static struct sock *unix_find_socket_byinode(struct inode *i)
 	}
 	s = NULL;
 found:
-	spin_unlock(&unix_table_lock);
+	spin_unlock(&unix_table_locks[hash]);
 	return s;
 }
 
@@ -873,8 +878,10 @@ static int unix_autobind(struct socket *sock)
 	struct sock *sk = sock->sk;
 	struct net *net = sock_net(sk);
 	struct unix_sock *u = unix_sk(sk);
-	static u32 ordernum = 1;
+	static atomic_t ordernum = ATOMIC_INIT(0);
 	struct unix_address *addr;
+	unsigned int new_hash, old_hash;
+	u32 num;
 	int err;
 	unsigned int retries = 0;
 
@@ -895,15 +902,16 @@ static int unix_autobind(struct socket *sock)
 	refcount_set(&addr->refcnt, 1);
 
 retry:
-	addr->len = sprintf(addr->name->sun_path+1, "%05x", ordernum) + 1 + sizeof(short);
+	num = (u32)atomic_inc_return(&ordernum) & 0xFFFFF;
+	addr->len = sprintf(addr->name->sun_path+1, "%05x", num) + 1 + sizeof(short);
 	addr->hash = unix_hash_fold(csum_partial(addr->name, addr->len, 0));
+	new_hash = addr->hash ^ sk->sk_type;
 
-	spin_lock(&unix_table_lock);
-	ordernum = (ordernum+1)&0xFFFFF;
+	spin_lock(&unix_table_locks[new_hash]);
 
 	if (__unix_find_socket_byname(net, addr->name, addr->len, sock->type,
 				      addr->hash)) {
-		spin_unlock(&unix_table_lock);
+		spin_unlock(&unix_table_locks[new_hash]);
 		/*
 		 * __unix_find_socket_byname() may take long time if many names
 		 * are already in use.
@@ -917,12 +925,16 @@ retry:
 		}
 		goto retry;
 	}
-	addr->hash ^= sk->sk_type;
+	addr->hash = new_hash;
+	old_hash = sk->sk_hash;
 
+	spin_lock_nested(&unix_table_locks[old_hash], SINGLE_DEPTH_NESTING);
 	__unix_remove_socket(sk);
+	sk->sk_hash = new_hash;
 	smp_store_release(&u->addr, addr);
-	__unix_insert_socket(&unix_socket_table[addr->hash], sk);
-	spin_unlock(&unix_table_lock);
+	__unix_insert_socket(&unix_socket_table[new_hash], sk);
+	spin_unlock(&unix_table_locks[old_hash]);
+	spin_unlock(&unix_table_locks[new_hash]);
 	err = 0;
 
 out:	mutex_unlock(&u->bindlock);
@@ -1073,28 +1085,40 @@ static int unix_bind(struct socket *sock, struct sockaddr *uaddr, int addr_len)
 	if (sun_path[0]) {
 		addr->hash = UNIX_HASH_SIZE;
 		hash = d_backing_inode(path.dentry)->i_ino & (UNIX_HASH_SIZE - 1);
-		spin_lock(&unix_table_lock);
+		spin_lock(&unix_table_locks[hash]);
 		u->path = path;
 		list = &unix_socket_table[hash];
 	} else {
-		spin_lock(&unix_table_lock);
+		unsigned int bhash = addr->hash;
+
+		spin_lock(&unix_table_locks[bhash]);
 		err = -EADDRINUSE;
 		if (__unix_find_socket_byname(net, sunaddr, addr_len,
 					      sk->sk_type, hash)) {
 			unix_release_addr(addr);
+			hash = bhash;
 			goto out_unlock;
 		}
 
-		list = &unix_socket_table[addr->hash];
+		hash = bhash;
+		list = &unix_socket_table[hash];
 	}
 
-	err = 0;
-	__unix_remove_socket(sk);
-	smp_store_release(&u->addr, addr);
-	__unix_insert_socket(list, sk);
+	{
+		unsigned int old_hash = sk->sk_hash;
+
+		spin_lock_nested(&unix_table_locks[old_hash],
+				 SINGLE_DEPTH_NESTING);
+		err = 0;
+		__unix_remove_socket(sk);
+		sk->sk_hash = hash;
+		smp_store_release(&u->addr, addr);
+		__unix_insert_socket(list, sk);
+		spin_unlock(&unix_table_locks[old_hash]);
+	}
 
 out_unlock:
-	spin_unlock(&unix_table_lock);
+	spin_unlock(&unix_table_locks[hash]);
 out_up:
 	mutex_unlock(&u->bindlock);
 out_put:
@@ -2839,17 +2863,23 @@ static struct sock *unix_next_socket(struct seq_file *seq,
 	unsigned long bucket;
 
 	while (sk > (struct sock *)SEQ_START_TOKEN) {
+		bucket = sk->sk_hash;
 		sk = sk_next(sk);
-		if (!sk)
+		if (!sk) {
+			spin_unlock(&unix_table_locks[bucket]);
 			goto next_bucket;
+		}
 		if (sock_net(sk) == seq_file_net(seq))
 			return sk;
 	}
 
 	do {
+		bucket = get_bucket(*pos);
+		spin_lock(&unix_table_locks[bucket]);
 		sk = unix_from_bucket(seq, pos);
 		if (sk)
 			return sk;
+		spin_unlock(&unix_table_locks[bucket]);
 
 next_bucket:
 		bucket = get_bucket(*pos) + 1;
@@ -2860,10 +2890,7 @@ next_bucket:
 }
 
 static void *unix_seq_start(struct seq_file *seq, loff_t *pos)
-	__acquires(unix_table_lock)
 {
-	spin_lock(&unix_table_lock);
-
 	if (!*pos)
 		return SEQ_START_TOKEN;
 
@@ -2880,9 +2907,11 @@ static void *unix_seq_next(struct seq_file *seq, void *v, loff_t *pos)
 }
 
 static void unix_seq_stop(struct seq_file *seq, void *v)
-	__releases(unix_table_lock)
 {
-	spin_unlock(&unix_table_lock);
+	struct sock *sk = v;
+
+	if (sk && sk != SEQ_START_TOKEN)
+		spin_unlock(&unix_table_locks[sk->sk_hash]);
 }
 
 static int unix_seq_show(struct seq_file *seq, void *v)
@@ -2978,9 +3007,12 @@ static struct pernet_operations unix_net_ops = {
 
 static int __init af_unix_init(void)
 {
-	int rc = -1;
+	int i, rc = -1;
 
 	BUILD_BUG_ON(sizeof(struct unix_skb_parms) > sizeof_field(struct sk_buff, cb));
+
+	for (i = 0; i < ARRAY_SIZE(unix_table_locks); i++)
+		spin_lock_init(&unix_table_locks[i]);
 
 	rc = proto_register(&unix_proto, 1);
 	if (rc != 0) {
