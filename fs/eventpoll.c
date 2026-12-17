@@ -1123,11 +1123,8 @@ static int ep_poll_callback(wait_queue_entry_t *wait, unsigned mode, int sync, v
 	struct epitem *epi = ep_item_from_wait(wait);
 	struct eventpoll *ep = epi->ep;
 	__poll_t pollflags = key_to_poll(key);
+	__poll_t events = READ_ONCE(epi->event.events);
 	int ewake = 0;
-
-	spin_lock_irqsave(&ep->wq.lock, flags);
-
-	ep_set_busy_poll_napi_id(epi);
 
 	/*
 	 * If the event mask does not contain any poll(2) event, we consider the
@@ -1135,8 +1132,8 @@ static int ep_poll_callback(wait_queue_entry_t *wait, unsigned mode, int sync, v
 	 * EPOLLONESHOT bit that disables the descriptor when an event is received,
 	 * until the next EPOLL_CTL_MOD will be issued.
 	 */
-	if (!(epi->event.events & ~EP_PRIVATE_BITS))
-		goto out_unlock;
+	if (!(events & ~EP_PRIVATE_BITS))
+		goto out_unlocked;
 
 	/*
 	 * Check the events coming with the callback. At this stage, not
@@ -1144,8 +1141,12 @@ static int ep_poll_callback(wait_queue_entry_t *wait, unsigned mode, int sync, v
 	 * callback. We need to be able to handle both cases here, hence the
 	 * test for "key" != NULL before the event match test.
 	 */
-	if (pollflags && !(pollflags & epi->event.events))
-		goto out_unlock;
+	if (pollflags && !(pollflags & events))
+		goto out_unlocked;
+
+	spin_lock_irqsave(&ep->wq.lock, flags);
+
+	ep_set_busy_poll_napi_id(epi);
 
 	/*
 	 * If we are transferring events to userspace, we can hold no locks
@@ -1203,6 +1204,7 @@ static int ep_poll_callback(wait_queue_entry_t *wait, unsigned mode, int sync, v
 
 out_unlock:
 	spin_unlock_irqrestore(&ep->wq.lock, flags);
+out_unlocked:
 
 	/* We have to call this outside the lock */
 	if (pwake)
@@ -1571,7 +1573,7 @@ static int ep_modify(struct eventpoll *ep, struct epitem *epi,
 	 * otherwise we might miss an event that happens between the
 	 * f_op->poll() call and the new event set registering.
 	 */
-	epi->event.events = event->events; /* need barrier below */
+	WRITE_ONCE(epi->event.events, event->events); /* need barrier below */
 	epi->event.data = event->data; /* protected by mtx */
 	if (epi->event.events & EPOLLWAKEUP) {
 		if (!ep_has_wakeup_source(epi))
