@@ -5473,7 +5473,7 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	struct reclaim_state rs = {};
 	struct reclaim_state *saved_state = current->reclaim_state;
 
-	VM_WARN_ON_ONCE(root_reclaim(sc));
+	VM_WARN_ON_ONCE(root_reclaim(sc) && !lru_gen_switching());
 	VM_WARN_ON_ONCE(!sc->may_writepage || !sc->may_unmap);
 
 	/* The native 4.19 memcg reclaim entry has no walk-state owner. */
@@ -6505,9 +6505,11 @@ static void shrink_node_memcg(struct pglist_data *pgdat, struct mem_cgroup *memc
 	struct blk_plug plug;
 	bool scan_adjusted;
 
-#ifdef CONFIG_MEMCG
-	if (lru_gen_enabled()) {
-		lru_gen_shrink_lruvec(lruvec, sc);
+#if defined(CONFIG_MEMCG) && defined(CONFIG_LRU_GEN)
+	if (lru_gen_switching() ? READ_ONCE(lruvec->lrugen.enabled) : lru_gen_enabled()) {
+		*lru_pages = 0;
+		if (sc->may_writepage && sc->may_unmap)
+			lru_gen_shrink_lruvec(lruvec, sc);
 		return;
 	}
 #endif
@@ -6711,10 +6713,28 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 	unsigned long nr_reclaimed, nr_scanned;
 	bool reclaimable = false;
 
-	if (lru_gen_enabled() && root_reclaim(sc)) {
+	if (lru_gen_enabled() && !lru_gen_switching() && root_reclaim(sc)) {
 		memset(&sc->nr, 0, sizeof(sc->nr));
 		nr_scanned = sc->nr_scanned;
 		lru_gen_shrink_node(pgdat, sc);
+
+		if (current_is_kswapd()) {
+			if (sc->nr.writeback && sc->nr.writeback == sc->nr.taken)
+				set_bit(PGDAT_WRITEBACK, &pgdat->flags);
+			if (sc->nr.dirty && sc->nr.dirty == sc->nr.congested)
+				set_bit(PGDAT_CONGESTED, &pgdat->flags);
+			if (sc->nr.unqueued_dirty &&
+			    sc->nr.unqueued_dirty == sc->nr.file_taken)
+				set_bit(PGDAT_DIRTY, &pgdat->flags);
+			if (sc->nr.immediate)
+				congestion_wait(BLK_RW_ASYNC, HZ/10);
+		}
+
+		if (!sc->hibernation_mode && !current_is_kswapd() &&
+		    current_may_throttle() &&
+		    pgdat_memcg_congested(pgdat, sc->target_mem_cgroup))
+			wait_iff_congested(BLK_RW_ASYNC, HZ/10);
+
 		return sc->nr_scanned != nr_scanned;
 	}
 
