@@ -4878,7 +4878,6 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 	int refs = page_lru_refs(page);
 	int tier = lru_tier_from_refs(refs);
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
-	bool dirty, writeback;
 
 	VM_WARN_ON_ONCE_PAGE(gen >= MAX_NR_GENS, page);
 
@@ -4916,21 +4915,6 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 		return true;
 	}
 
-	dirty = PageDirty(page);
-	writeback = PageWriteback(page);
-	if (type == LRU_GEN_FILE && dirty) {
-		sc->nr.file_taken += delta;
-		if (!writeback)
-			sc->nr.unqueued_dirty += delta;
-	}
-
-	/* waiting for writeback */
-	if (writeback || (type == LRU_GEN_FILE && dirty)) {
-		gen = page_inc_gen(lruvec, page, true);
-		list_move(&page->lru, &lrugen->lists[gen][type][zone]);
-		return true;
-	}
-
 	return false;
 }
 
@@ -4954,8 +4938,9 @@ static bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_c
 		return false;
 	}
 
-	/* for shrink_page_list() */
-	ClearPageReclaim(page);
+	/* preserve PG_reclaim on dirty/writeback pages for shrink_page_list() */
+	if (!PageDirty(page) && !PageWriteback(page))
+		ClearPageReclaim(page);
 
 	success = lru_gen_del_page(lruvec, page, true);
 	VM_WARN_ON_ONCE_PAGE(!success, page);
@@ -5154,6 +5139,17 @@ retry:
 	 */
 	if (stat.nr_unqueued_dirty && stat.nr_unqueued_dirty == isolated)
 		wakeup_flusher_threads(WB_REASON_VMSCAN);
+
+	sc->nr.dirty += stat.nr_dirty;
+	sc->nr.congested += stat.nr_congested;
+	sc->nr.unqueued_dirty += stat.nr_unqueued_dirty;
+	sc->nr.writeback += stat.nr_writeback;
+	sc->nr.immediate += stat.nr_immediate;
+	if (!skip_retry) {
+		sc->nr.taken += isolated;
+		if (type == LRU_GEN_FILE)
+			sc->nr.file_taken += isolated;
+	}
 
 	list_for_each_entry_safe_reverse(page, next, &list, lru) {
 		DEFINE_MIN_SEQ(lruvec);
